@@ -1,178 +1,295 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react'
+import AuthModal from '@/components/AuthModal'
+import ChartRenderer from '@/components/ChartRenderer'
+import FeedbackPanel, { feedbackMessages } from '@/components/FeedbackPanel'
+import HistoryDrawer from '@/components/HistoryDrawer'
+import {
+  createThreadId,
+  createThreadTitle,
+  deleteCloudThread,
+  fetchCloudThreads,
+  isCloudSyncUser,
+  loadActiveChatId,
+  loadLastAuthScope,
+  loadLocalThreads,
+  mergeThreads,
+  resolveStorageScope,
+  saveActiveChatId,
+  saveLastAuthScope,
+  saveLocalThreads,
+  sortThreads,
+  syncCloudThread,
+} from '@/lib/chatHistory'
+import { subscribeAuthState, type AuthUser } from '@/lib/firebaseAuth'
+import {
+  buildChatReply,
+  classifyPromptIntent,
+  resolveReplyLanguage,
+  type ReplyLanguage,
+} from '@/lib/intentRouter'
+import {
+  executeChat,
+  executeQuery,
+  QueryApiError,
+  resolveChatEndpoint,
+  submitFeedbackNonBlocking,
+} from '@/services/queryApi'
+import type {
+  ChatThread,
+  Language,
+  MessageFeedback,
+  PersistedChatMessage,
+  Theme,
+} from '@/types/query'
 
 const paths = {
-  search: <><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></>,
-  mic: <><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21m-3 0h6"/></>,
-  send: <path d="M12 19V5m-6 6 6-6 6 6"/>,
-  sales: <path d="M4 5v15h16m-11-4v-4m5 4V8m5 8v-6"/>,
-  trend: <path d="m3 17 6-6 4 4 7-8m-5 0h5v5"/>,
-  news: <><rect x="5" y="4" width="15" height="16" rx="2"/><path d="M9 8h7m-7 4h7m-7 4h4"/></>,
-  profit: <><circle cx="12" cy="12" r="8.5"/><path d="M9 8.5h6m-6 3h6m-5-3c4 0 4 5 0 5H9l5 3"/></>,
-  arrow: <path d="M6 18 18 6M8 6h10v10"/>,
-  globe: <><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></>,
-  settings: <><path d="m10 3-.7 2.4-1.5.9-2.4-.6-2 3.4 1.7 1.8v2.2l-1.7 1.8 2 3.4 2.4-.6 1.5.9L10 21h4l.7-2.4 1.5-.9 2.4.6 2-3.4-1.7-1.8v-2.2l1.7-1.8-2-3.4-2.4.6-1.5-.9L14 3Z"/><circle cx="12" cy="12" r="2.7"/></>,
-  light: <><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19"/></>,
-  dark: <path d="M20.5 15A8.8 8.8 0 0 1 9 3.5 8.8 8.8 0 1 0 20.5 15Z"/>,
-  close: <path d="m6 6 12 12M18 6 6 18"/>,
-  stop: <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/>,
-  info: <><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></>,
+  mic: (
+    <>
+      <rect x="9" y="3" width="6" height="12" rx="3" />
+      <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21m-3 0h6" />
+    </>
+  ),
+  send: <path d="M12 19V5m-6 6 6-6 6 6" />,
+  plus: <path d="M12 5v14M5 12h14" />,
+  history: (
+    <>
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l3 2" />
+    </>
+  ),
+  sales: <path d="M4 5v15h16m-11-4v-4m5 4V8m5 8v-6" />,
+  trend: <path d="m3 17 6-6 4 4 7-8m-5 0h5v5" />,
+  pie: (
+    <>
+      <path d="M21 12A9 9 0 1 1 12 3v9Z" />
+      <path d="M21 9A6 6 0 0 0 15 3v6Z" />
+    </>
+  ),
+  table: (
+    <>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+      <path d="M3.5 9.5h17M9.5 9.5v10" />
+    </>
+  ),
+  settings: (
+    <>
+      <path d="m10 3-.7 2.4-1.5.9-2.4-.6-2 3.4 1.7 1.8v2.2l-1.7 1.8 2 3.4 2.4-.6 1.5.9L10 21h4l.7-2.4 1.5-.9 2.4.6 2-3.4-1.7-1.8v-2.2l1.7-1.8-2-3.4-2.4.6-1.5-.9L14 3Z" />
+      <circle cx="12" cy="12" r="2.7" />
+    </>
+  ),
+  light: (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19" />
+    </>
+  ),
+  dark: <path d="M20.5 15A8.8 8.8 0 0 1 9 3.5 8.8 8.8 0 1 0 20.5 15Z" />,
+  close: <path d="m6 6 12 12M18 6 6 18" />,
+  stop: <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none" />,
+  copy: (
+    <>
+      <rect x="9" y="9" width="13" height="13" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </>
+  ),
+  check: <path d="M20 6 9 17l-5-5" />,
+  retry: (
+    <>
+      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+      <path d="M21 3v6h-6" />
+    </>
+  ),
+  edit: (
+    <>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+    </>
+  ),
+  thumbUp: (
+    <>
+      <path d="M7 10v12" />
+      <path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
+    </>
+  ),
+  thumbDown: (
+    <>
+      <path d="M17 14V2" />
+      <path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z" />
+    </>
+  ),
 }
 
-function Icon({ name, className = 'size-5' }: { name: keyof typeof paths; className?: string }) {
-  return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className={className}>{paths[name]}</svg>
-}
-
-function Spark({ small = false }: { small?: boolean }) {
-  return <svg aria-hidden="true" viewBox="0 0 48 48" className={small ? 'size-[21px]' : 'size-[50px]'}>
-    <path fill={small ? 'white' : '#4285F4'} d="M21 5c2.4 10.1 6.9 14.6 17 17-10.1 2.4-14.6 6.9-17 17C18.6 28.9 14.1 24.4 4 22 14.1 19.6 18.6 15.1 21 5Z"/>
-    <path fill={small ? 'white' : '#EA4335'} d="M38 3c.8 3.8 2.2 5.2 6 6-3.8.8-5.2 2.2-6 6-.8-3.8-2.2-5.2-6-6 3.8-.8 5.2-2.2 6-6Z"/>
-    <path fill={small ? 'white' : '#34A853'} d="M39 28c1 4.5 2.5 6 7 7-4.5 1-6 2.5-7 7-1-4.5-2.5-6-7-7 4.5-1 6-2.5 7-7Z"/>
-    <circle cx="10" cy="37" r="2.8" fill={small ? 'white' : '#FBBC05'}/>
-  </svg>
-}
-
-const backgroundCharts = [
-  { kind: 'line', accent: '#4285F4', position: '-left-5 top-7 -rotate-12 lg:left-[11%] lg:top-[7%]' },
-  { kind: 'bars', accent: '#34A853', position: '-right-7 bottom-5 rotate-12 lg:right-[8%] lg:bottom-[7%]' },
-  { kind: 'donut', accent: '#FBBC05', position: 'hidden -rotate-6 lg:block lg:left-[15%] lg:bottom-[8%]' },
-] as const
-
-function BusinessBackdrop() {
-  return <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
-    <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_7%_60%,#4285f412,transparent_44%),radial-gradient(ellipse_at_93%_32%,#4285f417,transparent_40%),radial-gradient(ellipse_at_92%_85%,#34a8530e,transparent_38%)]"/>
-    <svg viewBox="0 0 1440 760" preserveAspectRatio="xMidYMid slice" className="absolute top-0 left-1/2 hidden h-full w-full min-w-[1180px] -translate-x-1/2 lg:block">
-      <defs>
-        <linearGradient id="chart-wash" x2="0" y2="1"><stop stopColor="#4285F4" stopOpacity=".48"/><stop offset="1" stopColor="#4285F4" stopOpacity="0"/></linearGradient>
-        <filter id="soften"><feGaussianBlur stdDeviation=".65"/></filter>
-      </defs>
-      <g filter="url(#soften)">
-        <g opacity=".12" transform="translate(35 390) rotate(-9 115 68)">
-          <rect width="235" height="145" rx="20" fill="white" stroke="#4285F4" strokeWidth="1.5"/>
-          <path d="M21 103h193M21 76h193M21 49h193" stroke="#4285F4" strokeDasharray="3 5"/>
-          <path d="M21 107 57 87 84 94 119 63 155 68 186 42 214 28v92H21Z" fill="url(#chart-wash)"/>
-          <path d="m21 107 36-20 27 7 35-31 36 5 31-26 28-14" stroke="#4285F4" strokeWidth="3" fill="none" strokeLinecap="round" strokeLinejoin="round"/>
-          <path d="M23 25h49m-49 9h29" stroke="#4285F4" strokeWidth="3" strokeLinecap="round"/>
-        </g>
-        <g opacity=".10" transform="translate(121 224) rotate(-9 68 33)">
-          <rect width="137" height="72" rx="15" fill="white" stroke="#34A853" strokeWidth="1.5"/>
-          <circle cx="25" cy="29" r="11" fill="#34A853"/>
-          <path d="m20 31 4-5 3 2 4-5" stroke="white" strokeWidth="1.7" fill="none"/>
-          <path d="M45 22h54m-54 27h36" stroke="#34A853" strokeWidth="3" strokeLinecap="round"/>
-          <text x="45" y="42" fill="#276a38" fontSize="15" fontWeight="700">+12.8%</text>
-        </g>
-        <g opacity=".12" transform="translate(1190 232) rotate(10 102 77)">
-          <rect width="206" height="151" rx="19" fill="white" stroke="#4285F4" strokeWidth="1.5"/>
-          <path d="M19 117h166M19 86h166M19 55h166" stroke="#4285F4" strokeDasharray="3 5"/>
-          <rect x="26" y="83" width="17" height="34" rx="4" fill="#4285F4"/>
-          <rect x="54" y="70" width="17" height="47" rx="4" fill="#34A853"/>
-          <rect x="82" y="79" width="17" height="38" rx="4" fill="#FBBC05"/>
-          <rect x="110" y="52" width="17" height="65" rx="4" fill="#4285F4"/>
-          <rect x="138" y="60" width="17" height="57" rx="4" fill="#EA4335"/>
-          <rect x="166" y="43" width="17" height="74" rx="4" fill="#4285F4"/>
-          <path d="M22 27h63m-63 10h36" stroke="#4285F4" strokeWidth="3" strokeLinecap="round"/>
-        </g>
-        <g opacity=".11" transform="translate(1194 462) rotate(8 78 40)">
-          <rect width="156" height="82" rx="16" fill="white" stroke="#4285F4" strokeWidth="1.5"/>
-          <circle cx="33" cy="40" r="17" stroke="#4285F4" strokeWidth="5" fill="none"/>
-          <path d="M33 23a17 17 0 0 1 16 22" fill="none" stroke="#FBBC05" strokeWidth="5"/>
-          <path d="M65 27h58m-58 27h40" stroke="#4285F4" strokeWidth="3" strokeLinecap="round"/>
-          <text x="65" y="47" fill="#2259af" fontSize="15" fontWeight="700">₹48,250</text>
-        </g>
-        <g opacity=".11" fill="none" strokeWidth="2">
-          <circle cx="94" cy="162" r="9" stroke="#4285F4"/><circle cx="1143" cy="174" r="8" stroke="#FBBC05"/>
-          <circle cx="1156" cy="609" r="7" stroke="#4285F4"/><circle cx="312" cy="577" r="5" stroke="#34A853"/>
-          <path d="M280 335v15m-7.5-7.5H288" stroke="#FBBC05"/><path d="M1343 600v15m-7.5-7.5h15" stroke="#34A853"/>
-          <rect x="218" y="601" width="13" height="13" rx="3" transform="rotate(25 224 607)" stroke="#EA4335"/>
-          <rect x="1326" y="165" width="11" height="11" rx="2" transform="rotate(25 1332 171)" stroke="#4285F4"/>
-        </g>
-      </g>
+function Icon({
+  name,
+  className = 'size-5',
+}: {
+  name: keyof typeof paths
+  className?: string
+}) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      {paths[name]}
     </svg>
-    {backgroundCharts.map(({ kind, accent, position }) => (
-      <svg key={kind} viewBox="0 0 170 88" className={`absolute w-[118px] text-[#e4edfc] opacity-[.12] blur-[.45px] lg:w-[150px] dark:text-[#385781] ${position}`}>
-        <rect x="1" y="1" width="168" height="86" rx="16" fill="currentColor" stroke={accent} strokeWidth="2"/>
-        <path d="M15 17h41m-41 7h24" fill="none" stroke={accent} strokeWidth="3" strokeLinecap="round"/>
-        {kind === 'line' && <>
-          <path d="M15 46h140M15 63h140" stroke={accent} strokeDasharray="3 4"/>
-          <path d="m17 66 23-18 22 10 24-21 25 9 19-9 21-15" fill="none" stroke={accent} strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/>
-          <circle cx="151" cy="22" r="4" fill="#EA4335"/>
-        </>}
-        {kind === 'bars' && [20, 33, 28, 45, 39, 52].map((height, index) => (
-          <rect key={index} x={18 + index * 23} y={72 - height} width="12" height={height} rx="3" fill={['#4285F4', accent, '#FBBC05'][index % 3]}/>
-        ))}
-        {kind === 'donut' && <>
-          <circle cx="42" cy="54" r="18" fill="none" stroke="#4285F4" strokeWidth="7"/>
-          <path d="M42 36a18 18 0 0 1 17 24" fill="none" stroke={accent} strokeWidth="7"/>
-          <path d="M78 43h59M78 55h38M78 67h51" stroke="#34A853" strokeWidth="3" strokeLinecap="round"/>
-        </>}
-      </svg>
-    ))}
-  </div>
+  )
+}
+
+function AmbientBackdrop({ subtle = false }: { subtle?: boolean }) {
+  return (
+    <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
+      <div
+        className={`qura-aurora absolute -inset-[12%] transition-opacity duration-500 ${
+          subtle ? 'opacity-45' : 'opacity-100'
+        } bg-[radial-gradient(ellipse_55%_42%_at_50%_18%,rgba(34,211,238,0.10),transparent_68%),radial-gradient(ellipse_48%_40%_at_72%_66%,rgba(59,130,246,0.07),transparent_66%)] dark:bg-[radial-gradient(ellipse_55%_42%_at_50%_18%,rgba(34,211,238,0.11),transparent_68%),radial-gradient(ellipse_48%_40%_at_72%_66%,rgba(59,130,246,0.08),transparent_66%)]`}
+      />
+    </div>
+  )
 }
 
 const languages = [
-  { id: 'hi', label: 'हिन्दी' },
   { id: 'en', label: 'English' },
+  { id: 'hi', label: 'हिन्दी' },
 ] as const
 
-type Language = typeof languages[number]['id']
 const themes = ['light', 'dark'] as const
-type Theme = typeof themes[number]
+const THEME_STORAGE_KEY = 'qura_theme_v1'
+const LANG_STORAGE_KEY = 'qura_lang_v1'
+
+function getInitialLanguage(): Language {
+  try {
+    const stored = window.localStorage.getItem(LANG_STORAGE_KEY)
+    if (stored === 'hi' || stored === 'en') {
+      return stored
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return 'en'
+}
+
+function getInitialTheme(): Theme {
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY)
+    if (stored === 'light' || stored === 'dark') {
+      return stored
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return 'dark'
+}
 
 const copy = {
   hi: {
-    heading: 'आज क्या बिक्री हो रही है?', subtitle: 'आज के व्यापार की जानकारी बताइए।',
-    badge: 'AI बिज़नेस सर्च', placeholder: 'आज क्या जानना चाहते हैं?', listening: 'सुन रहा हूँ...',
-    language: 'भाषा', profile: 'प्रोफ़ाइल', start: 'माइक्रोफ़ोन चालू करें', stop: 'माइक्रोफ़ोन बंद करें',
-    search: 'खोजें', result: 'खोज परिणाम', demo: 'डेमो जवाब', dismiss: 'जवाब बंद करें',
-    footer: 'आपका AI व्यापार सहायक', close: 'बंद करें',
-    settings: 'सेटिंग्स', appearance: 'थीम', light: 'लाइट', dark: 'डार्क',
-    guest: 'आप अतिथि के रूप में यह डेमो इस्तेमाल कर रहे हैं। आपकी खोजें सेव नहीं होतीं।',
+    heading: 'शोरूम डेटा से पूछें।',
+    subtitle: 'रीड-ओनली SQL, चार्ट और जवाब।',
+    placeholder: 'बिक्री, कारों या रेवेन्यू के बारे में पूछें...',
+    listening: 'सुन रहा हूँ...',
+    language: 'भाषा',
+    signIn: 'साइन इन',
+    profile: 'खाता और प्रोफ़ाइल',
+    history: 'इतिहास',
+    newChat: 'नई चैट',
+    switchToLight: 'लाइट थीम चालू करें',
+    switchToDark: 'डार्क थीम चालू करें',
+    start: 'माइक्रोफ़ोन चालू करें',
+    stop: 'माइक्रोफ़ोन बंद करें',
+    search: 'विश्लेषण करें',
+    loading: 'क्वेरी बन रही है...',
+    footer: 'QURA AI — Talk Data. See Insights.',
+    close: 'बंद करें',
+    copyMessage: 'कॉपी करें',
+    copied: 'कॉपी हो गया!',
+    retry: 'फिर से चलाएँ',
+    editPrompt: 'प्रॉम्प्ट संपादित करें',
+    like: 'पसंद',
+    dislike: 'नापसंद',
+    settings: 'सेटिंग्स',
+    appearance: 'थीम',
+    light: 'लाइट',
+    dark: 'डार्क',
     unsupported: 'वॉइस इनपुट इस ब्राउज़र में उपलब्ध नहीं है। आप अपना सवाल टाइप कर सकते हैं।',
     permission: 'माइक्रोफ़ोन की अनुमति दें या अपना सवाल टाइप करें।',
     noSpeech: 'आवाज़ नहीं मिल सकी। फिर कोशिश करें या अपना सवाल टाइप करें।',
     failed: 'माइक्रोफ़ोन शुरू नहीं हो सका। आप अपना सवाल टाइप कर सकते हैं।',
-    fallback: 'इस डेमो में लाइव व्यापार डेटा या AI जवाब उपलब्ध नहीं हैं। उदाहरण के लिए “आज की बिक्री” खोजें।',
   },
   en: {
-    heading: "What's selling today?", subtitle: "Get insights about today's business.",
-    badge: 'AI BUSINESS SEARCH', placeholder: 'What would you like to know today?', listening: 'Listening...',
-    language: 'Language', profile: 'Profile', start: 'Start microphone', stop: 'Stop microphone',
-    search: 'Search', result: 'Search result', demo: 'Demo answer', dismiss: 'Dismiss answer',
-    footer: 'Your AI business assistant', close: 'Close',
-    settings: 'Settings', appearance: 'Theme', light: 'Light', dark: 'Dark',
-    guest: 'You’re using this demo as a guest. Your searches are not saved.',
+    heading: 'Ask showroom data.',
+    subtitle: 'Read-only SQL, charts, and answers.',
+    placeholder: 'Ask about sales, cars, or revenue...',
+    listening: 'Listening...',
+    language: 'Language',
+    signIn: 'Sign In',
+    profile: 'Account & Profile',
+    history: 'History',
+    newChat: 'New chat',
+    switchToLight: 'Switch to light mode',
+    switchToDark: 'Switch to dark mode',
+    start: 'Start microphone',
+    stop: 'Stop microphone',
+    search: 'Run analysis',
+    loading: 'Analyzing showroom data...',
+    footer: 'QURA AI — Talk Data. See Insights.',
+    close: 'Close',
+    copyMessage: 'Copy',
+    copied: 'Copied!',
+    retry: 'Regenerate',
+    editPrompt: 'Edit prompt',
+    like: 'Like',
+    dislike: 'Dislike',
+    settings: 'Settings',
+    appearance: 'Theme',
+    light: 'Light',
+    dark: 'Dark',
     unsupported: 'Voice input is not available in this browser. You can type your question instead.',
     permission: 'Allow microphone access or type your question.',
     noSpeech: 'No speech was picked up. Try again or type your question.',
     failed: 'The microphone could not start. You can type your question instead.',
-    fallback: 'This demo doesn’t have live business data or AI answers. Search for “Today’s Sales” to see an example.',
   },
-}
+} as const
 
-const suggestions = [
-  { icon: 'sales', color: 'bg-[#eaf2ff] text-[#225cc4]', hi: { title: 'आज की बिक्री', answer: 'कुल बिक्री, ऑर्डर की संख्या और प्रति ऑर्डर औसत बिक्री की तुलना पिछले कारोबारी दिन से करें।' }, en: { title: "Today's Sales", answer: 'Compare total sales, order count, and average order value with the previous business day.' } },
-  { icon: 'trend', color: 'bg-[#e7f5ec] text-[#20723d]', hi: { title: 'बाजार के ट्रेंड', answer: 'बाजार के रुझान समझने के लिए ग्राहकों की पूछताछ, बिक्री में बदलाव और प्रतिस्पर्धियों की पेशकश देखें।' }, en: { title: 'Market Trends', answer: 'Look at what customers are asking for, which products are gaining sales, and what competitors are offering.' } },
-  { icon: 'news', color: 'bg-[#fff5db] text-[#855602]', hi: { title: 'व्यापार की खबरें', answer: 'इस डेमो में लाइव खबरें उपलब्ध नहीं हैं। अपने क्षेत्र में कीमतों, नीतियों और आपूर्ति में बदलाव पर नज़र रखें।' }, en: { title: 'Business News', answer: 'Live news isn’t available in this demo. Look for changes in prices, policy, and supply in your sector.' } },
-  { icon: 'profit', color: 'bg-[#fcece9] text-[#b33c30]', hi: { title: 'मुनाफे का विश्लेषण', answer: 'शुद्ध मुनाफा निकालने के लिए कुल बिक्री में से माल की लागत, संचालन खर्च और कर घटाएँ।' }, en: { title: 'Profit Analysis', answer: 'To calculate net profit, subtract the cost of goods, operating expenses, and taxes from total sales.' } },
+const showroomPrompts = [
+  {
+    icon: 'sales',
+    color: 'bg-[#eaf2ff] text-[#225cc4] dark:bg-blue-950/80 dark:text-blue-200',
+    hi: 'टॉप 5 कारें',
+    en: 'Top 5 cars',
+  },
+  {
+    icon: 'trend',
+    color: 'bg-[#e7f5ec] text-[#20723d] dark:bg-emerald-950/70 dark:text-emerald-200',
+    hi: 'मासिक ट्रेंड',
+    en: 'Monthly trend',
+  },
+  {
+    icon: 'pie',
+    color: 'bg-[#fff5db] text-[#855602] dark:bg-amber-950/70 dark:text-amber-200',
+    hi: 'पेमेंट शेयर',
+    en: 'Payment share',
+  },
+  {
+    icon: 'table',
+    color: 'bg-[#fcece9] text-[#b33c30] dark:bg-red-950/70 dark:text-red-200',
+    hi: 'इंदौर ग्राहक',
+    en: 'Indore customers',
+  },
 ] as const
-
-function matchSuggestion(question: string) {
-  const normalized = question.toLowerCase().replace(/’/g, "'")
-  return suggestions.find((item) => languages.some(({ id }) => item[id].title.toLowerCase() === normalized))
-}
-
-function PreferenceGroup({ label, children }: { label: string; children: ReactNode }) {
-  return <fieldset>
-    <legend className="mb-2 text-sm font-semibold">{label}</legend>
-    <div className="grid grid-cols-2 gap-1 rounded-2xl border border-[#dce7f8] bg-[#f3f7ff] p-1 dark:border-slate-600 dark:bg-[#101827]">{children}</div>
-  </fieldset>
-}
-
-function PreferenceButton({ active, onClick, lang, font = '', children }: {
-  active: boolean; onClick: () => void; lang?: Language; font?: string; children: ReactNode
-}) {
-  return <button type="button" lang={lang} aria-pressed={active} onClick={onClick} className={`flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-xl px-2 text-sm font-semibold ${font} ${active ? 'bg-white text-[#245bb7] shadow-sm ring-1 ring-inset ring-blue-200 dark:bg-blue-950 dark:text-blue-200 dark:ring-blue-400/60' : 'text-[#536178] hover:bg-white dark:text-slate-200 dark:hover:bg-slate-700'}`}>{children}</button>
-}
 
 type VoiceCapture = {
   lang: string
@@ -185,30 +302,231 @@ type VoiceCapture = {
   abort: () => void
 }
 
+interface PendingQueryState {
+  chatId: string
+  question: string
+}
+
+interface DislikeDraftState {
+  chatId: string
+  msgId: string
+  reasons: string[]
+  comment: string
+}
+
+interface FeedbackNoticeState {
+  chatId: string
+  msgId: string
+  message: string
+}
+
+function findPrecedingUserQuestion(
+  messages: PersistedChatMessage[],
+  assistantIndex: number,
+): string {
+  for (let i = assistantIndex - 1; i >= 0; i -= 1) {
+    if (messages[i].role === 'user') {
+      return messages[i].content
+    }
+  }
+  return ''
+}
+
+function resolveMessageFeedbackLanguage(
+  messages: PersistedChatMessage[],
+  assistantIndex: number,
+  assistantMsg: PersistedChatMessage,
+  fallbackLanguage: Language,
+): ReplyLanguage {
+  const question = findPrecedingUserQuestion(messages, assistantIndex)
+  if (question) {
+    const promptLang = resolveReplyLanguage(question, fallbackLanguage)
+    if (promptLang !== 'en') return promptLang
+  }
+  return resolveReplyLanguage(assistantMsg.content, fallbackLanguage)
+}
+
+function PreferenceGroup({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <fieldset>
+      <legend className="mb-2 text-sm font-semibold">{label}</legend>
+      <div className="grid grid-cols-2 gap-1 rounded-2xl border border-slate-200/80 bg-slate-100/80 p-1 dark:border-white/[0.08] dark:bg-[#0b0f17]">
+        {children}
+      </div>
+    </fieldset>
+  )
+}
+
+function PreferenceButton({
+  active,
+  onClick,
+  lang,
+  font = '',
+  children,
+}: {
+  active: boolean
+  onClick: () => void
+  lang?: Language
+  font?: string
+  children: ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      lang={lang}
+      aria-pressed={active}
+      onClick={onClick}
+      className={`flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-xl px-2 text-sm font-semibold transition-colors duration-200 ${font} ${
+        active
+          ? 'bg-white text-[#245bb7] shadow-sm ring-1 ring-inset ring-blue-200 dark:bg-[#1e2636] dark:text-cyan-200 dark:ring-cyan-400/30'
+          : 'text-[#536178] hover:bg-white/70 dark:text-slate-300 dark:hover:bg-white/[0.06]'
+      }`}
+    >
+      {children}
+    </button>
+  )
+}
+
 export default function App() {
+  const initialScopeRef = useRef<string>(loadLastAuthScope())
+  const [storageScope, setStorageScope] = useState<string>(initialScopeRef.current)
+  const [threads, setThreads] = useState<ChatThread[]>(() =>
+    loadLocalThreads(initialScopeRef.current),
+  )
+  const [activeChatId, setActiveChatId] = useState<string | null>(() => {
+    const scope = initialScopeRef.current
+    const savedId = loadActiveChatId(scope)
+    if (!savedId) return null
+    const existing = loadLocalThreads(scope)
+    return existing.some((item) => item.id === savedId) ? savedId : null
+  })
+  const [pendingQuery, setPendingQuery] = useState<PendingQueryState | null>(null)
   const [query, setQuery] = useState('')
-  const [result, setResult] = useState('')
-  const [language, setLanguage] = useState<Language>('hi')
+  const [language, setLanguage] = useState<Language>(getInitialLanguage)
   const [listening, setListening] = useState(false)
   const [voiceNote, setVoiceNote] = useState('')
-  const [theme, setTheme] = useState<Theme>('light')
-  const [panel, setPanel] = useState<'profile' | 'settings'>('settings')
+  const [theme, setTheme] = useState<Theme>(getInitialTheme)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [authOpen, setAuthOpen] = useState(false)
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null)
+  const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [dislikeDraft, setDislikeDraft] = useState<DislikeDraftState | null>(null)
+  const [feedbackNotice, setFeedbackNotice] = useState<FeedbackNoticeState | null>(null)
+
   const capture = useRef<VoiceCapture | null>(null)
-  const input = useRef<HTMLInputElement>(null)
-  const dialog = useRef<HTMLDialogElement>(null)
+  const abortController = useRef<AbortController | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const threadEndRef = useRef<HTMLDivElement>(null)
+  const settingsDialog = useRef<HTMLDialogElement>(null)
+  const threadsRef = useRef<ChatThread[]>(threads)
+  const copyTimerRef = useRef<number | null>(null)
+  const feedbackNoticeTimerRef = useRef<number | null>(null)
+  const msgSeq = useRef(0)
+
+  threadsRef.current = threads
+
   const text = copy[language]
-  const matchedResult = matchSuggestion(result)?.[language]
+  const activeThread = activeChatId
+    ? threads.find((item) => item.id === activeChatId) ?? null
+    : null
+  const isGenerating = pendingQuery !== null && pendingQuery.chatId === activeChatId
+  const hasConversation =
+    (activeThread !== null && activeThread.messages.length > 0) || isGenerating
+  const cloudSyncActive = isCloudSyncUser(authUser)
 
-  function openPanel(next: typeof panel) {
-    setPanel(next)
-    dialog.current?.showModal()
-  }
+  useEffect(() => {
+    let active = true
+    const unsubscribe = subscribeAuthState((nextUser) => {
+      if (!active) return
+      setAuthUser(nextUser)
 
-  useEffect(() => () => capture.current?.abort(), [])
+      const nextScope = resolveStorageScope(nextUser)
+      saveLastAuthScope(nextScope)
+      setStorageScope(nextScope)
+
+      const localForScope = loadLocalThreads(nextScope)
+      const savedActiveId = loadActiveChatId(nextScope)
+      threadsRef.current = localForScope
+      setThreads(localForScope)
+      setActiveChatId(
+        savedActiveId && localForScope.some((item) => item.id === savedActiveId)
+          ? savedActiveId
+          : null,
+      )
+
+      if (isCloudSyncUser(nextUser)) {
+        const uid = nextUser.uid
+        void (async () => {
+          const cloudThreads = await fetchCloudThreads(uid)
+          if (!active || !cloudThreads) return
+          const merged = mergeThreads(loadLocalThreads(nextScope), cloudThreads)
+          saveLocalThreads(nextScope, merged)
+          threadsRef.current = merged
+          setThreads(merged)
+          setActiveChatId((current) => {
+            const target = current ?? loadActiveChatId(nextScope)
+            return target && merged.some((item) => item.id === target) ? target : null
+          })
+        })()
+      }
+    })
+
+    return () => {
+      active = false
+      unsubscribe()
+      capture.current?.abort()
+      abortController.current?.abort()
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+      if (feedbackNoticeTimerRef.current !== null) {
+        window.clearTimeout(feedbackNoticeTimerRef.current)
+      }
+    }
+  }, [])
+
   useEffect(() => {
     document.documentElement.lang = language
-    document.title = `Vyapar AI — ${copy[language].footer}`
+    document.title =
+      language === 'hi'
+        ? 'QURA AI — आपका AI डेटा एनालिस्ट'
+        : 'QURA AI — Talk Data. See Insights.'
   }, [language])
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    const metaTheme = document.querySelector('meta[name="theme-color"]')
+    if (metaTheme) {
+      metaTheme.setAttribute('content', theme === 'dark' ? '#0b0f17' : '#f8fafc')
+    }
+  }, [theme])
+
+  useEffect(() => {
+    const dialog = settingsDialog.current
+    if (!dialog) return
+    if (settingsOpen && !dialog.open) {
+      dialog.showModal()
+    } else if (!settingsOpen && dialog.open) {
+      dialog.close()
+    }
+  }, [settingsOpen])
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`
+  }, [query, hasConversation])
+
+  useEffect(() => {
+    if (!hasConversation) return
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    threadEndRef.current?.scrollIntoView({
+      behavior: reduceMotion ? 'auto' : 'smooth',
+      block: 'end',
+    })
+  }, [hasConversation, activeThread?.messages.length, isGenerating])
 
   function stopVoice() {
     const speech = capture.current
@@ -221,25 +539,44 @@ export default function App() {
   function switchLanguage(next: Language) {
     if (next === language) return
     stopVoice()
-    setQuery((current) => matchSuggestion(current)?.[next].title ?? current)
     setLanguage(next)
+    try {
+      window.localStorage.setItem(LANG_STORAGE_KEY, next)
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }
+
+  function selectTheme(next: Theme) {
+    setTheme(next)
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next)
+    } catch {
+      // Ignore storage restrictions.
+    }
   }
 
   function toggleVoice() {
     if (listening) return stopVoice()
     setVoiceNote('')
     setListening(true)
-    const browser = window as Window & { SpeechRecognition?: new () => VoiceCapture; webkitSpeechRecognition?: new () => VoiceCapture }
+    const browser = window as Window & {
+      SpeechRecognition?: new () => VoiceCapture
+      webkitSpeechRecognition?: new () => VoiceCapture
+    }
     const Recognition = browser.SpeechRecognition ?? browser.webkitSpeechRecognition
     if (!Recognition) {
       setVoiceNote(text.unsupported)
+      setListening(false)
       return
     }
     const speech = new Recognition()
     speech.lang = language === 'hi' ? 'hi-IN' : 'en-IN'
     speech.interimResults = true
     speech.onresult = ({ results }) => {
-      if (capture.current === speech) setQuery(Array.from(results, (item) => item[0].transcript).join(' '))
+      if (capture.current === speech) {
+        setQuery(Array.from(results, (item) => item[0].transcript).join(' '))
+      }
     }
     speech.onend = () => {
       if (capture.current !== speech) return
@@ -249,7 +586,9 @@ export default function App() {
     speech.onerror = ({ error }) => {
       if (capture.current !== speech) return
       setListening(false)
-      if (error !== 'aborted') setVoiceNote(error === 'not-allowed' ? text.permission : text.noSpeech)
+      if (error !== 'aborted') {
+        setVoiceNote(error === 'not-allowed' ? text.permission : text.noSpeech)
+      }
     }
     capture.current = speech
     try {
@@ -261,115 +600,1147 @@ export default function App() {
     }
   }
 
-  function search(question: string) {
-    const value = question.trim()
+  function persistThreadUpdate(
+    targetChatId: string,
+    updater: (existing: ChatThread | undefined) => ChatThread,
+    scopeSnapshot: string,
+    userSnapshot: AuthUser | null,
+  ) {
+    const current = threadsRef.current
+    const existing = current.find((item) => item.id === targetChatId)
+    const nextThread = updater(existing)
+    const nextList = sortThreads([
+      nextThread,
+      ...current.filter((item) => item.id !== targetChatId),
+    ])
+    threadsRef.current = nextList
+    setThreads(nextList)
+    saveLocalThreads(scopeSnapshot, nextList)
+
+    if (isCloudSyncUser(userSnapshot)) {
+      void syncCloudThread(userSnapshot.uid, nextThread)
+    }
+  }
+
+  async function runAnalysis(rawQuestion: string) {
+    const value = rawQuestion.trim()
     if (!value) {
-      input.current?.focus()
+      textareaRef.current?.focus()
       return
     }
     stopVoice()
-    setQuery(value)
-    setResult(value)
+    abortController.current?.abort()
+    const controller = new AbortController()
+    abortController.current = controller
+
+    const scopeSnapshot = storageScope
+    const userSnapshot = authUser
+    const targetChatId = activeChatId ?? createThreadId()
+    const now = Date.now()
+    const intentMode = classifyPromptIntent(value)
+
+    const userMsg: PersistedChatMessage = {
+      id: `msg_${now}_${++msgSeq.current}`,
+      role: 'user',
+      mode: intentMode,
+      content: value,
+      createdAt: now,
+    }
+
+    setQuery('')
+    setDislikeDraft(null)
+    setFeedbackNotice(null)
+    setActiveChatId(targetChatId)
+    saveActiveChatId(scopeSnapshot, targetChatId)
+
+    if (intentMode === 'chat') {
+      if (!resolveChatEndpoint()) {
+        setPendingQuery(null)
+        const replyAt = Date.now()
+        const chatReply: PersistedChatMessage = {
+          id: `msg_${replyAt}_${++msgSeq.current}`,
+          role: 'assistant',
+          mode: 'chat',
+          content: buildChatReply(value, language),
+          createdAt: replyAt,
+        }
+
+        persistThreadUpdate(
+          targetChatId,
+          (existing) =>
+            existing
+              ? {
+                  ...existing,
+                  updatedAt: replyAt,
+                  language,
+                  messages: [...existing.messages, userMsg, chatReply],
+                }
+              : {
+                  id: targetChatId,
+                  title: createThreadTitle(value),
+                  updatedAt: replyAt,
+                  language,
+                  messages: [userMsg, chatReply],
+                },
+          scopeSnapshot,
+          userSnapshot,
+        )
+        return
+      }
+
+      setPendingQuery({ chatId: targetChatId, question: value })
+      persistThreadUpdate(
+        targetChatId,
+        (existing) =>
+          existing
+            ? {
+                ...existing,
+                updatedAt: now,
+                language,
+                messages: [...existing.messages, userMsg],
+              }
+            : {
+                id: targetChatId,
+                title: createThreadTitle(value),
+                updatedAt: now,
+                language,
+                messages: [userMsg],
+              },
+        scopeSnapshot,
+        userSnapshot,
+      )
+
+      try {
+        const chatOutcome = await executeChat(value, {
+          language,
+          signal: controller.signal,
+        })
+        if (controller.signal.aborted) return
+
+        const replyAt = Date.now()
+        const chatReply: PersistedChatMessage = {
+          id: `msg_${replyAt}_${++msgSeq.current}`,
+          role: 'assistant',
+          mode: 'chat',
+          content: chatOutcome.reply,
+          createdAt: replyAt,
+        }
+
+        persistThreadUpdate(
+          targetChatId,
+          (existing) =>
+            existing
+              ? {
+                  ...existing,
+                  updatedAt: replyAt,
+                  language,
+                  messages: [...existing.messages, chatReply],
+                }
+              : {
+                  id: targetChatId,
+                  title: createThreadTitle(value),
+                  updatedAt: replyAt,
+                  language,
+                  messages: [userMsg, chatReply],
+                },
+          scopeSnapshot,
+          userSnapshot,
+        )
+      } catch (error) {
+        if (controller.signal.aborted) return
+        const replyAt = Date.now()
+        const chatReply: PersistedChatMessage = {
+          id: `msg_${replyAt}_${++msgSeq.current}`,
+          role: 'assistant',
+          mode: 'chat',
+          content: buildChatReply(value, language),
+          createdAt: replyAt,
+        }
+
+        persistThreadUpdate(
+          targetChatId,
+          (existing) =>
+            existing
+              ? {
+                  ...existing,
+                  updatedAt: replyAt,
+                  language,
+                  messages: [...existing.messages, chatReply],
+                }
+              : {
+                  id: targetChatId,
+                  title: createThreadTitle(value),
+                  updatedAt: replyAt,
+                  language,
+                  messages: [userMsg, chatReply],
+                },
+          scopeSnapshot,
+          userSnapshot,
+        )
+      } finally {
+        if (abortController.current === controller) {
+          setPendingQuery(null)
+        }
+      }
+      return
+    }
+
+    setPendingQuery({ chatId: targetChatId, question: value })
+
+    persistThreadUpdate(
+      targetChatId,
+      (existing) =>
+        existing
+          ? {
+              ...existing,
+              updatedAt: now,
+              language,
+              messages: [...existing.messages, userMsg],
+            }
+          : {
+              id: targetChatId,
+              title: createThreadTitle(value),
+              updatedAt: now,
+              language,
+              messages: [userMsg],
+            },
+      scopeSnapshot,
+      userSnapshot,
+    )
+
+    try {
+      const nextOutcome = await executeQuery(value, {
+        language,
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted) return
+
+      const doneAt = Date.now()
+      const assistantMsg: PersistedChatMessage = {
+        id: `msg_${doneAt}_${++msgSeq.current}`,
+        role: 'assistant',
+        mode: 'sql',
+        content: nextOutcome.response.summary,
+        createdAt: doneAt,
+        outcome: nextOutcome,
+      }
+
+      persistThreadUpdate(
+        targetChatId,
+        (existing) =>
+          existing
+            ? {
+                ...existing,
+                updatedAt: doneAt,
+                language,
+                messages: [...existing.messages, assistantMsg],
+              }
+            : {
+                id: targetChatId,
+                title: createThreadTitle(value),
+                updatedAt: doneAt,
+                language,
+                messages: [userMsg, assistantMsg],
+              },
+        scopeSnapshot,
+        userSnapshot,
+      )
+    } catch (error) {
+      if (controller.signal.aborted) return
+      const errAt = Date.now()
+      const errorText =
+        error instanceof QueryApiError
+          ? error.message
+          : error instanceof Error && error.message
+            ? error.message
+            : 'Failed to execute showroom query.'
+
+      const errorMsg: PersistedChatMessage = {
+        id: `msg_${errAt}_${++msgSeq.current}`,
+        role: 'assistant',
+        mode: 'chat',
+        content: errorText,
+        createdAt: errAt,
+        error: errorText,
+      }
+
+      persistThreadUpdate(
+        targetChatId,
+        (existing) =>
+          existing
+            ? {
+                ...existing,
+                updatedAt: errAt,
+                language,
+                messages: [...existing.messages, errorMsg],
+              }
+            : {
+                id: targetChatId,
+                title: createThreadTitle(value),
+                updatedAt: errAt,
+                language,
+                messages: [userMsg, errorMsg],
+              },
+        scopeSnapshot,
+        userSnapshot,
+      )
+    } finally {
+      if (abortController.current === controller) {
+        setPendingQuery(null)
+      }
+    }
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    search(query)
+    void runAnalysis(query)
   }
 
-  function reset() {
-    stopVoice()
-    setQuery('')
-    setResult('')
+  function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault()
+      if (!isGenerating) {
+        void runAnalysis(query)
+      }
+    }
   }
+
+  async function handleCopyMessage(msgId: string, content: string) {
+    if (!content) return
+    try {
+      await navigator.clipboard.writeText(content)
+      setCopiedId(msgId)
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedId((current) => (current === msgId ? null : current))
+      }, 2000)
+    } catch {
+      // Clipboard API unavailable or blocked.
+    }
+  }
+
+  function handleEditPrompt(content: string) {
+    setQuery(content)
+    window.setTimeout(() => {
+      const el = textareaRef.current
+      if (!el) return
+      el.focus()
+      const end = el.value.length
+      el.setSelectionRange(end, end)
+    }, 0)
+  }
+
+  function handleRetryAssistant(assistantIndex: number) {
+    if (!activeThread || isGenerating) return
+    const promptText = findPrecedingUserQuestion(activeThread.messages, assistantIndex)
+    if (!promptText.trim()) return
+
+    setDislikeDraft(null)
+    setFeedbackNotice(null)
+
+    if (assistantIndex === activeThread.messages.length - 1) {
+      const priorUserMsg = activeThread.messages[assistantIndex - 1]
+      if (priorUserMsg?.role === 'user') {
+        const truncated = activeThread.messages.slice(0, assistantIndex - 1)
+        const targetChatId = activeThread.id
+        persistThreadUpdate(
+          targetChatId,
+          (existing) => ({
+            id: targetChatId,
+            title: existing?.title ?? createThreadTitle(promptText),
+            updatedAt: Date.now(),
+            language,
+            messages: truncated,
+          }),
+          storageScope,
+          authUser,
+        )
+      }
+    }
+
+    void runAnalysis(promptText)
+  }
+
+  function showFeedbackNotice(
+    targetChatId: string,
+    msgId: string,
+    message: string,
+    durationMs = 4500,
+  ) {
+    setFeedbackNotice({ chatId: targetChatId, msgId, message })
+    if (feedbackNoticeTimerRef.current !== null) {
+      window.clearTimeout(feedbackNoticeTimerRef.current)
+    }
+    feedbackNoticeTimerRef.current = window.setTimeout(() => {
+      setFeedbackNotice((current) =>
+        current && current.chatId === targetChatId && current.msgId === msgId ? null : current,
+      )
+    }, durationMs)
+  }
+
+  function clearFeedbackNotice(msgId: string) {
+    if (feedbackNoticeTimerRef.current !== null) {
+      window.clearTimeout(feedbackNoticeTimerRef.current)
+      feedbackNoticeTimerRef.current = null
+    }
+    setFeedbackNotice((current) => (current && current.msgId === msgId ? null : current))
+  }
+
+  function updateMessageFeedback(
+    targetChatId: string,
+    msgId: string,
+    nextFeedback: MessageFeedback | undefined,
+  ) {
+    const now = Date.now()
+    persistThreadUpdate(
+      targetChatId,
+      (existing) => {
+        if (!existing) {
+          return {
+            id: targetChatId,
+            title: 'Untitled chat',
+            updatedAt: now,
+            language,
+            messages: [],
+          }
+        }
+        return {
+          ...existing,
+          updatedAt: now,
+          messages: existing.messages.map((item) => {
+            if (item.id !== msgId) return item
+            if (!nextFeedback) {
+              const { feedback: _removed, ...rest } = item
+              return rest
+            }
+            return {
+              ...item,
+              feedback: nextFeedback,
+            }
+          }),
+        }
+      },
+      storageScope,
+      authUser,
+    )
+  }
+
+  function handleLikeMessage(msg: PersistedChatMessage, msgIndex: number) {
+    if (!activeThread) return
+    const targetChatId = activeThread.id
+    if (dislikeDraft?.msgId === msg.id) {
+      setDislikeDraft(null)
+    }
+
+    if (msg.feedback?.rating === 'up') {
+      updateMessageFeedback(targetChatId, msg.id, undefined)
+      clearFeedbackNotice(msg.id)
+      return
+    }
+
+    const updatedAt = Date.now()
+    const nextFeedback: MessageFeedback = {
+      rating: 'up',
+      updatedAt,
+    }
+    updateMessageFeedback(targetChatId, msg.id, nextFeedback)
+
+    const replyLang = resolveMessageFeedbackLanguage(
+      activeThread.messages,
+      msgIndex,
+      msg,
+      language,
+    )
+    showFeedbackNotice(targetChatId, msg.id, feedbackMessages[replyLang].likeThanks, 4000)
+
+    submitFeedbackNonBlocking({
+      chatId: targetChatId,
+      messageId: msg.id,
+      rating: 'up',
+      mode: msg.mode,
+      question: findPrecedingUserQuestion(activeThread.messages, msgIndex) || undefined,
+      sql: msg.outcome?.response.sql || undefined,
+      updatedAt,
+    })
+  }
+
+  function handleDislikeClick(msg: PersistedChatMessage) {
+    if (!activeThread) return
+    const targetChatId = activeThread.id
+    clearFeedbackNotice(msg.id)
+
+    if (msg.feedback?.rating === 'down') {
+      updateMessageFeedback(targetChatId, msg.id, undefined)
+      setDislikeDraft((current) => (current?.msgId === msg.id ? null : current))
+      return
+    }
+
+    const updatedAt = Date.now()
+    updateMessageFeedback(targetChatId, msg.id, {
+      rating: 'down',
+      updatedAt,
+    })
+    setDislikeDraft({
+      chatId: targetChatId,
+      msgId: msg.id,
+      reasons: [],
+      comment: '',
+    })
+  }
+
+  function handleToggleDislikeReason(reasonId: string) {
+    setDislikeDraft((current) => {
+      if (!current) return current
+      const exists = current.reasons.includes(reasonId)
+      return {
+        ...current,
+        reasons: exists
+          ? current.reasons.filter((item) => item !== reasonId)
+          : [...current.reasons, reasonId],
+      }
+    })
+  }
+
+  function handleDislikeSubmit(
+    msg: PersistedChatMessage,
+    msgIndex: number,
+    skipped = false,
+  ) {
+    if (!activeThread) return
+    const targetChatId = activeThread.id
+    const activeDraft =
+      dislikeDraft && dislikeDraft.chatId === targetChatId && dislikeDraft.msgId === msg.id
+        ? dislikeDraft
+        : null
+
+    const reasons = !skipped && activeDraft ? activeDraft.reasons : []
+    const comment = !skipped && activeDraft ? activeDraft.comment.trim() : ''
+    const updatedAt = Date.now()
+
+    const nextFeedback: MessageFeedback = {
+      rating: 'down',
+      submitted: true,
+      updatedAt,
+    }
+    if (reasons.length > 0) {
+      nextFeedback.reasons = reasons
+    }
+    if (comment) {
+      nextFeedback.comment = comment
+    }
+
+    updateMessageFeedback(targetChatId, msg.id, nextFeedback)
+    setDislikeDraft(null)
+
+    const replyLang = resolveMessageFeedbackLanguage(
+      activeThread.messages,
+      msgIndex,
+      msg,
+      language,
+    )
+    const msgText = skipped
+      ? feedbackMessages[replyLang].skipThanks
+      : feedbackMessages[replyLang].submitThanks
+    showFeedbackNotice(targetChatId, msg.id, msgText, 5500)
+
+    submitFeedbackNonBlocking({
+      chatId: targetChatId,
+      messageId: msg.id,
+      rating: 'down',
+      reasons: reasons.length > 0 ? reasons : undefined,
+      comment: comment || undefined,
+      mode: msg.mode,
+      question: findPrecedingUserQuestion(activeThread.messages, msgIndex) || undefined,
+      sql: msg.outcome?.response.sql || undefined,
+      updatedAt,
+    })
+  }
+
+  function startNewChat() {
+    stopVoice()
+    abortController.current?.abort()
+    setPendingQuery(null)
+    setDislikeDraft(null)
+    setFeedbackNotice(null)
+    setQuery('')
+    setActiveChatId(null)
+    saveActiveChatId(storageScope, null)
+    window.setTimeout(() => textareaRef.current?.focus(), 0)
+  }
+
+  function selectThread(chatId: string) {
+    stopVoice()
+    abortController.current?.abort()
+    setPendingQuery(null)
+    setDislikeDraft(null)
+    setFeedbackNotice(null)
+    setQuery('')
+    setActiveChatId(chatId)
+    saveActiveChatId(storageScope, chatId)
+  }
+
+  function removeThread(chatId: string) {
+    if (pendingQuery?.chatId === chatId) {
+      abortController.current?.abort()
+      setPendingQuery(null)
+    }
+    if (dislikeDraft?.chatId === chatId) {
+      setDislikeDraft(null)
+    }
+    if (feedbackNotice?.chatId === chatId) {
+      setFeedbackNotice(null)
+    }
+    const next = threadsRef.current.filter((item) => item.id !== chatId)
+    threadsRef.current = next
+    setThreads(next)
+    saveLocalThreads(storageScope, next)
+    if (activeChatId === chatId) {
+      setActiveChatId(null)
+      saveActiveChatId(storageScope, null)
+    }
+    if (isCloudSyncUser(authUser)) {
+      void deleteCloudThread(authUser.uid, chatId)
+    }
+  }
+
+  const userInitial = (authUser?.displayName || 'A').charAt(0).toUpperCase()
+
+  const composer = (
+    <div
+      data-loading={isGenerating ? 'true' : 'false'}
+      className="qura-composer-shell bg-slate-200/90 shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] dark:bg-white/[0.09] dark:shadow-[0_12px_32px_rgba(0,0,0,0.45)]"
+    >
+      <form
+        onSubmit={submit}
+        role="search"
+        className="relative z-[1] flex w-full items-end gap-2 rounded-[22.5px] bg-white py-2 pr-2 pl-4 backdrop-blur-md transition-colors duration-200 sm:gap-2.5 sm:pr-2.5 sm:pl-5 dark:bg-[#0b111d]"
+      >
+        <textarea
+          ref={textareaRef}
+          rows={1}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={handleComposerKeyDown}
+          onFocus={() => {
+            if (listening) stopVoice()
+          }}
+          aria-label={text.placeholder}
+          placeholder={listening ? text.listening : text.placeholder}
+          className={`max-h-40 min-h-[40px] min-w-0 flex-1 resize-none bg-transparent py-2 text-[15px] leading-6 placeholder:text-slate-400 focus-visible:outline-hidden sm:text-[16px] dark:placeholder:text-slate-400 ${
+            language === 'hi' ? 'pt-2.5' : ''
+          }`}
+        />
+        <div className="flex shrink-0 items-center gap-1.5 pb-0.5">
+          <button
+            type="button"
+            aria-label={listening ? text.stop : text.start}
+            aria-pressed={listening}
+            onClick={toggleVoice}
+            className={`relative isolate grid size-9 cursor-pointer place-items-center rounded-full transition-[transform,color,background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:scale-105 active:scale-95 sm:size-10 ${
+              listening
+                ? 'bg-cyan-500/15 text-cyan-600 dark:bg-cyan-400/15 dark:text-cyan-300'
+                : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/[0.07] dark:hover:text-slate-100'
+            }`}
+          >
+            {listening && (
+              <span className="absolute inset-1 -z-10 animate-ping rounded-full bg-cyan-400/25 motion-reduce:animate-none" />
+            )}
+            <Icon name={listening ? 'stop' : 'mic'} className="size-[18px]" />
+          </button>
+          <button
+            type="submit"
+            disabled={isGenerating}
+            aria-label={text.search}
+            className="grid size-9 cursor-pointer place-items-center rounded-full bg-gradient-to-tr from-[#2864ce] to-cyan-500 text-white shadow-xs transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:scale-105 hover:opacity-95 active:scale-95 disabled:cursor-wait disabled:opacity-60 sm:size-10"
+          >
+            <Icon name="send" className="size-[18px]" />
+          </button>
+        </div>
+      </form>
+    </div>
+  )
 
   return (
-    <div data-theme={theme} className={`flex min-h-dvh flex-col bg-white text-[#182236] dark:bg-[#101827] dark:text-slate-100 dark:scheme-dark ${language === 'hi' ? 'font-hindi' : 'font-sans'}`}>
-      <header className="z-10 flex min-h-[74px] flex-wrap items-center justify-between gap-2 border-b border-[#e9edf4] bg-white px-3 py-2 sm:px-10 lg:px-12 dark:border-slate-700 dark:bg-[#121c2e]">
-        <button type="button" onClick={reset} lang="en" aria-label="Vyapar AI home" className="flex min-h-11 shrink-0 cursor-pointer items-center gap-2 rounded-xl font-sans">
-          <span className="grid size-[35px] place-items-center rounded-[11px] bg-[#eaf2ff] shadow-[0_3px_8px_#4285f42b]">
-            <svg aria-hidden="true" viewBox="0 0 32 32" className="size-7" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M6 13h20v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1z" fill="#fff5dc" stroke="#254066" strokeWidth="1.5"/>
-              <rect x="9" y="17" width="7" height="5" rx="1" fill="#a9d6ff" stroke="#254066" strokeWidth="1.3"/>
-              <path d="M19 27v-8a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v8" fill="#4285F4" stroke="#254066" strokeWidth="1.3"/>
-              <path d="M7.5 6h17l3.5 6v1a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0v-1z" fill="#fff5dc"/>
-              <path d="M7.5 6H12l-2 6v1a3 3 0 0 1-6 0v-1zM16 6h4l2 6v1a3 3 0 0 1-6 0z" fill="#EA4335"/>
-              <path d="M7.5 6h17l3.5 6v1a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0v-1zM5 27h22" fill="none" stroke="#254066" strokeWidth="1.5"/>
-            </svg>
-          </span>
-          <span className="text-[19px] font-bold tracking-[-0.055em]">Sells <span className="text-[#2763cc] dark:text-blue-300">Analyzer</span></span>
+    <div
+      data-theme={theme}
+      className={`flex min-h-dvh flex-col bg-[#f8fafc] text-[#182236] transition-colors duration-200 dark:bg-[#0b0f17] dark:text-slate-100 dark:scheme-dark ${
+        language === 'hi' ? 'font-hindi' : 'font-sans'
+      }`}
+    >
+      <AmbientBackdrop subtle={hasConversation} />
+
+      <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-2 border-b border-slate-200/75 bg-white/80 px-4 backdrop-blur-md transition-colors duration-200 sm:px-8 lg:px-12 dark:border-white/[0.06] dark:bg-[#0b0f17]/80">
+        <button
+          type="button"
+          onClick={startNewChat}
+          lang="en"
+          aria-label="QURA AI home"
+          className="flex min-h-10 shrink-0 cursor-pointer items-center rounded-xl font-sans transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:opacity-90 active:scale-[0.98]"
+        >
+          <img
+            src={theme === 'dark' ? '/qura-logo-horizontal.png' : '/qura-logo-horizontal-light.png'}
+            alt="QURA AI — Talk Data. See Insights."
+            width={120}
+            height={44}
+            className="h-9 w-auto shrink-0 object-contain sm:h-10"
+          />
         </button>
-        <div className="flex items-center gap-2 sm:gap-4">
-          <button type="button" onClick={() => openPanel('settings')} aria-label={text.settings} aria-haspopup="dialog" className="grid size-11 cursor-pointer place-items-center rounded-full border border-[#dbe8ff] text-[#536178] hover:bg-[#edf4ff] dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"><Icon name="settings"/></button>
-          <button type="button" onClick={() => openPanel('profile')} aria-label={text.profile} aria-haspopup="dialog" className="grid size-11 cursor-pointer place-items-center rounded-full border border-[#dbe8ff] bg-[#e8f1ff] font-sans text-[15px] font-semibold text-[#285ab3] hover:bg-[#dbeaff] dark:border-blue-400/40 dark:bg-blue-950 dark:text-blue-200 dark:hover:bg-blue-900"><span lang="en">A</span></button>
+
+        <div className="flex items-center gap-2 sm:gap-2.5">
+          {hasConversation && (
+            <button
+              type="button"
+              onClick={startNewChat}
+              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-slate-200/90 bg-white/75 px-3 text-xs font-semibold text-slate-600 transition-[transform,color,background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:bg-slate-100 active:scale-95 dark:border-white/[0.08] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-white/[0.08]"
+            >
+              <Icon name="plus" className="size-3.5" />
+              <span className="hidden sm:inline">{text.newChat}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setHistoryOpen(true)}
+            aria-label={text.history}
+            aria-haspopup="dialog"
+            className="inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-full border border-slate-200/90 bg-white/70 px-3 text-xs font-semibold text-[#536178] transition-[transform,color,background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:bg-slate-100 active:scale-95 dark:border-white/[0.08] dark:bg-[#131822] dark:text-slate-300 dark:hover:bg-white/[0.08]"
+          >
+            <Icon name="history" className="size-[17px]" />
+            {threads.length > 0 && (
+              <span className="rounded-full bg-cyan-500/15 px-1.5 py-0.5 text-[11px] font-bold tabular-nums text-[#285cb5] dark:text-cyan-300">
+                {threads.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => selectTheme(theme === 'dark' ? 'light' : 'dark')}
+            aria-label={theme === 'dark' ? text.switchToLight : text.switchToDark}
+            aria-pressed={theme === 'dark'}
+            className="grid size-10 cursor-pointer place-items-center rounded-full border border-slate-200/90 bg-white/70 text-[#536178] transition-[transform,color,background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:bg-slate-100 active:scale-95 dark:border-white/[0.08] dark:bg-[#131822] dark:text-slate-300 dark:hover:bg-white/[0.08]"
+          >
+            <Icon name={theme === 'dark' ? 'light' : 'dark'} className="size-[18px]" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            aria-label={text.settings}
+            aria-haspopup="dialog"
+            className="grid size-10 cursor-pointer place-items-center rounded-full border border-slate-200/90 bg-white/70 text-[#536178] transition-[transform,color,background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:rotate-45 hover:bg-slate-100 active:scale-95 dark:border-white/[0.08] dark:bg-[#131822] dark:text-slate-300 dark:hover:bg-white/[0.08]"
+          >
+            <Icon name="settings" className="size-[18px]" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAuthOpen(true)}
+            aria-label={text.profile}
+            aria-haspopup="dialog"
+            className="flex h-10 cursor-pointer items-center gap-2 rounded-full border border-slate-200/90 bg-white/80 px-3 font-sans text-sm font-semibold text-[#285ab3] transition-[transform,color,background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:bg-slate-100 active:scale-95 dark:border-white/[0.08] dark:bg-[#131822] dark:text-slate-100 dark:hover:bg-white/[0.08]"
+          >
+            <span className="grid size-6 place-items-center rounded-full bg-gradient-to-br from-cyan-400 to-blue-600 text-xs font-bold text-slate-950">
+              {authUser ? userInitial : 'Q'}
+            </span>
+            <span className="hidden max-w-[140px] truncate sm:inline">
+              {authUser ? authUser.displayName : text.signIn}
+            </span>
+          </button>
         </div>
       </header>
 
-      <main className="relative isolate flex flex-1 flex-col items-center px-4 pb-14 pt-14 sm:px-8 sm:pb-[76px] sm:pt-[clamp(76px,12vh,114px)]">
-        <BusinessBackdrop />
-        <div className="relative z-[1] flex w-full max-w-[788px] flex-col items-center">
-          <div className="grid size-[72px] place-items-center rounded-[22px] border border-[#e8eef9] bg-white shadow-[0_6px_24px_#3970ca16,0_2px_4px_#3b61a408] sm:size-[80px] sm:rounded-[24px]">
-            <svg aria-hidden="true" viewBox="0 0 32 32" className="size-[50px]" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M6 13h20v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1z" fill="#fff5dc" stroke="#254066" strokeWidth="1.5"/>
-              <rect x="9" y="17" width="7" height="5" rx="1" fill="#a9d6ff" stroke="#254066" strokeWidth="1.3"/>
-              <path d="M19 27v-8a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v8" fill="#4285F4" stroke="#254066" strokeWidth="1.3"/>
-              <path d="M7.5 6h17l3.5 6v1a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0v-1z" fill="#fff5dc"/>
-              <path d="M7.5 6H12l-2 6v1a3 3 0 0 1-6 0v-1zM16 6h4l2 6v1a3 3 0 0 1-6 0z" fill="#EA4335"/>
-              <path d="M7.5 6h17l3.5 6v1a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0v-1zM5 27h22" fill="none" stroke="#254066" strokeWidth="1.5"/>
-            </svg>
-          </div>
-          <div className="mt-[22px] inline-flex items-center gap-2 rounded-full border border-[#dfeaff] bg-[#edf4ff] px-3.5 py-1 text-sm font-semibold text-[#285cb5] dark:border-blue-400/40 dark:bg-blue-950 dark:text-blue-200"><span className="size-1.5 rounded-full bg-[#4285F4]"/>{text.badge}</div>
-          <h1 className="mt-5 text-center text-[clamp(29px,7.4vw,54px)] leading-[1.28] font-bold tracking-[-0.045em] sm:mt-[22px]">{text.heading}</h1>
-          <p className="mt-2 text-center text-base leading-7 text-[#57647a] sm:text-lg dark:text-slate-300">{text.subtitle}</p>
+      <main className="relative z-[1] flex flex-1 flex-col">
+        {!hasConversation ? (
+          <div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col items-center justify-center px-4 py-12 sm:px-6">
+            <div className="qura-enter relative grid size-16 place-items-center sm:size-[76px]">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -inset-6 rounded-full bg-[radial-gradient(circle,rgba(34,211,238,0.22)_0%,rgba(59,130,246,0.10)_45%,transparent_72%)]"
+              />
+              <div className="qura-sheen relative grid size-full place-items-center overflow-hidden rounded-2xl">
+                <img
+                  src="/qura-icon.png"
+                  alt="QURA AI"
+                  width={64}
+                  height={64}
+                  className="size-14 object-contain sm:size-16"
+                />
+              </div>
+            </div>
 
-          <div className="mt-7 w-full max-w-[730px] sm:mt-8">
-            <form onSubmit={submit} role="search" className="flex min-h-[66px] w-full items-center gap-2 rounded-[22px] border border-[#dce4f0] bg-white py-2 pr-2 pl-3.5 shadow-[0_8px_25px_#294a8110,0_2px_6px_#294a810a] transition-colors hover:border-[#4285F4] focus-within:border-[#4285F4] sm:min-h-[74px] sm:gap-3.5 sm:rounded-[25px] sm:pr-3 sm:pl-5 dark:border-slate-600 dark:bg-[#19263b] dark:hover:border-blue-300 dark:focus-within:border-blue-300">
-              <Icon name="search" className="size-[22px] shrink-0 text-[#5e7190] sm:size-6 dark:text-slate-300"/>
-              <input ref={input} value={query} onChange={(event) => setQuery(event.target.value)} onFocus={() => { if (listening) stopVoice() }} aria-label={text.placeholder} placeholder={listening ? text.listening : text.placeholder} className={`min-h-11 min-w-0 flex-1 bg-transparent text-[15px] placeholder:text-[#5e6e86] focus-visible:outline-hidden sm:text-[17px] dark:placeholder:text-slate-300 ${language === 'hi' ? 'pt-1' : ''}`}/>
-              <button type="button" aria-label={listening ? text.stop : text.start} aria-pressed={listening} onClick={toggleVoice} className={`relative isolate grid size-11 shrink-0 cursor-pointer place-items-center rounded-full ${listening ? 'bg-[#e2eeff] text-[#205cc2] dark:bg-blue-900 dark:text-blue-200' : 'text-[#50637f] hover:bg-[#edf4ff] hover:text-[#205cc2] dark:text-slate-200 dark:hover:bg-slate-700'}`}>
-                {listening && <span className="absolute inset-1 -z-10 animate-ping rounded-full bg-[#4285F4]/25 motion-reduce:animate-none"/>}
-                <Icon name={listening ? 'stop' : 'mic'} className="size-[21px]"/>
-              </button>
-              <span aria-hidden="true" className="hidden h-6 w-px bg-[#e7ebf2] sm:block dark:bg-slate-600"/>
-              <button type="submit" aria-label={text.search} className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-[14px] bg-[#2864ce] text-white shadow-[0_3px_8px_#2864ce36] hover:bg-[#204fa6] sm:size-12"><Icon name="send" className="size-[22px]"/></button>
-            </form>
-            <div aria-live="polite">
-              {listening && <p className="mt-3 flex items-center justify-center gap-2 text-sm font-semibold text-[#245bb7] dark:text-blue-200"><span className="size-2 animate-pulse rounded-full bg-[#4285F4]"/>{text.listening}</p>}
-              {voiceNote && <p className="mt-2 text-center text-sm text-[#57647a] dark:text-slate-300">{voiceNote}</p>}
+            <h1 className="qura-enter qura-enter-delay-1 mt-6 text-center text-[clamp(28px,6vw,46px)] leading-[1.16] font-bold tracking-[-0.035em]">
+              {text.heading}
+            </h1>
+            <p className="qura-enter qura-enter-delay-2 mt-3 max-w-[560px] text-center text-base leading-7 text-slate-600 sm:text-[17px] dark:text-slate-400">
+              {text.subtitle}
+            </p>
+
+            <div className="qura-enter qura-enter-delay-3 mt-8 w-full max-w-[720px]">
+              {composer}
+
+              <div className="mt-4 flex flex-wrap justify-center gap-2">
+                {showroomPrompts.map((item) => (
+                  <button
+                    key={item.en}
+                    type="button"
+                    onClick={() => void runAnalysis(item[language])}
+                    className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-full border border-slate-200/80 bg-white/80 px-3.5 py-1.5 text-xs font-medium text-[#182236] transition-[transform,border-color,background-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-blue-400/70 hover:bg-white active:scale-[0.97] sm:text-sm dark:border-white/[0.08] dark:bg-[#131822]/85 dark:text-slate-200 dark:hover:border-cyan-400/45 dark:hover:bg-[#182030]"
+                  >
+                    <span className={`grid size-5 place-items-center rounded-full ${item.color}`}>
+                      <Icon name={item.icon} className="size-3" />
+                    </span>
+                    <span>{item[language]}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div aria-live="polite">
+                {listening && (
+                  <p className="mt-3 flex items-center justify-center gap-2 text-sm font-semibold text-cyan-600 dark:text-cyan-300">
+                    <span className="size-2 animate-pulse rounded-full bg-cyan-400" />
+                    {text.listening}
+                  </p>
+                )}
+                {voiceNote && (
+                  <p className="mt-2 text-center text-sm text-slate-500 dark:text-slate-400">
+                    {voiceNote}
+                  </p>
+                )}
+              </div>
             </div>
           </div>
+        ) : (
+          <div className="mx-auto flex w-full max-w-[820px] flex-1 flex-col px-4 pt-6 sm:px-6">
+            <div className="flex flex-1 flex-col gap-5 pb-8">
+              {activeThread?.messages.map((msg, msgIndex) =>
+                msg.role === 'user' ? (
+                  <div key={msg.id} className="qura-msg-in group flex flex-col items-end gap-1.5">
+                    <div className="select-text ml-auto max-w-[84%] rounded-2xl rounded-br-md bg-[#2864ce] px-4 py-2.5 text-[15px] leading-6 whitespace-pre-wrap text-white shadow-xs dark:border dark:border-cyan-400/20 dark:bg-[#172235] dark:text-slate-100">
+                      {msg.content}
+                    </div>
+                    <div className="flex items-center gap-1 opacity-85 transition-opacity duration-150 sm:opacity-70 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                        aria-label={copiedId === msg.id ? text.copied : text.copyMessage}
+                        title={copiedId === msg.id ? text.copied : text.copyMessage}
+                        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-500 transition-[transform,color,background-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-slate-200/70 hover:text-slate-800 active:scale-95 dark:text-slate-400 dark:hover:bg-white/[0.08] dark:hover:text-slate-100"
+                      >
+                        <Icon
+                          name={copiedId === msg.id ? 'check' : 'copy'}
+                          className={`size-3.5 ${
+                            copiedId === msg.id ? 'text-emerald-500 dark:text-emerald-400' : ''
+                          }`}
+                        />
+                        <span>{copiedId === msg.id ? text.copied : text.copyMessage}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleEditPrompt(msg.content)}
+                        aria-label={text.editPrompt}
+                        title={text.editPrompt}
+                        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-500 transition-[transform,color,background-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-slate-200/70 hover:text-slate-800 active:scale-95 dark:text-slate-400 dark:hover:bg-white/[0.08] dark:hover:text-slate-100"
+                      >
+                        <Icon name="edit" className="size-3.5" />
+                        <span>{text.editPrompt}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div key={msg.id} className="qura-msg-in group flex items-start gap-3">
+                    <div className="mt-1 grid size-8 shrink-0 place-items-center rounded-xl border border-slate-200/80 bg-white dark:border-white/[0.08] dark:bg-[#131822]">
+                      <img
+                        src="/qura-icon.png"
+                        alt="QURA AI"
+                        width={20}
+                        height={20}
+                        className="size-5 object-contain"
+                      />
+                    </div>
 
-          {result && <section aria-label={text.result} aria-live="polite" className="relative mt-5 w-full max-w-[730px] rounded-[20px] border border-[#dce7f8] bg-white p-5 pr-14 shadow-sm dark:border-slate-600 dark:bg-[#19263b]">
-            <span className="text-sm font-semibold text-[#285cb5] dark:text-blue-200">{text.demo}</span>
-            <h2 className="mt-2 text-lg font-bold wrap-anywhere">{matchedResult?.title ?? result}</h2>
-            <p className="mt-1 text-[15px] leading-7 text-[#536178] dark:text-slate-300">{matchedResult?.answer ?? text.fallback}</p>
-            <button type="button" aria-label={text.dismiss} onClick={() => { setResult(''); input.current?.focus() }} className="absolute top-2 right-2 grid size-11 cursor-pointer place-items-center rounded-full text-[#536178] hover:bg-[#edf4ff] dark:text-slate-200 dark:hover:bg-slate-700"><Icon name="close"/></button>
-          </section>}
+                    <div className="min-w-0 flex-1">
+                      {msg.error ? (
+                        <div
+                          role="alert"
+                          className="select-text rounded-2xl border border-[#f5c2bc] bg-[#fcece9] px-4 py-3 text-sm font-medium text-[#b33c30] dark:border-red-500/35 dark:bg-red-950/50 dark:text-red-200"
+                        >
+                          {msg.error}
+                        </div>
+                      ) : msg.mode === 'sql' && msg.outcome ? (
+                        <ChartRenderer
+                          result={msg.outcome.response}
+                          source={msg.outcome.source}
+                          isMock={msg.outcome.isMock}
+                          language={language}
+                          reportPrompt={findPrecedingUserQuestion(activeThread.messages, msgIndex)}
+                          reportName={
+                            findPrecedingUserQuestion(activeThread.messages, msgIndex) ||
+                            activeThread.title
+                          }
+                          embedded
+                        />
+                      ) : (
+                        <div className="select-text rounded-2xl border border-slate-200/80 bg-white/95 px-4 py-3 text-[15px] leading-6 whitespace-pre-wrap text-[#182236] dark:border-white/[0.08] dark:bg-[#131822] dark:text-slate-100">
+                          {msg.content}
+                        </div>
+                      )}
 
-        </div>
-      </main>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1 opacity-85 transition-opacity duration-150 sm:opacity-75 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopyMessage(
+                              msg.id,
+                              msg.outcome?.response.summary || msg.error || msg.content,
+                            )
+                          }
+                          aria-label={copiedId === msg.id ? text.copied : text.copyMessage}
+                          title={copiedId === msg.id ? text.copied : text.copyMessage}
+                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-500 transition-[transform,color,background-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-slate-200/70 hover:text-slate-800 active:scale-95 dark:text-slate-400 dark:hover:bg-white/[0.08] dark:hover:text-slate-100"
+                        >
+                          <Icon
+                            name={copiedId === msg.id ? 'check' : 'copy'}
+                            className={`size-3.5 ${
+                              copiedId === msg.id ? 'text-emerald-500 dark:text-emerald-400' : ''
+                            }`}
+                          />
+                          <span>{copiedId === msg.id ? text.copied : text.copyMessage}</span>
+                        </button>
 
-      <footer className="flex min-h-[65px] flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-[#e9edf4] bg-white/75 px-4 py-3 text-sm text-[#536178] sm:px-10 lg:px-12 dark:border-slate-700 dark:bg-[#121c2e] dark:text-slate-300">
-        <div className="flex items-center gap-2"><span className="mb-0.5 size-[7px] shrink-0 rounded-full bg-[#34A853]"/>{text.footer}</div>
-        <div className="flex items-center gap-2"><Icon name="globe" className="mb-0.5 size-[17px]"/>{languages.find(({ id }) => id === language)?.label}</div>
-      </footer>
+                        <button
+                          type="button"
+                          disabled={isGenerating}
+                          onClick={() => handleRetryAssistant(msgIndex)}
+                          aria-label={text.retry}
+                          title={text.retry}
+                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-500 transition-[transform,color,background-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-slate-200/70 hover:text-slate-800 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-400 dark:hover:bg-white/[0.08] dark:hover:text-slate-100"
+                        >
+                          <Icon name="retry" className="size-3.5" />
+                          <span>{text.retry}</span>
+                        </button>
 
-      <dialog ref={dialog} aria-labelledby="panel-title" className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-[420px] rounded-3xl border border-[#e5eaf3] bg-white p-6 text-[#182236] shadow-xl backdrop:bg-[#172339]/45 dark:border-slate-600 dark:bg-[#19263b] dark:text-slate-100 dark:backdrop:bg-black/60">
-        <div className="flex items-center justify-between gap-4">
-          <h2 id="panel-title" className="text-xl font-bold">{text[panel]}</h2>
-          <button type="button" aria-label={text.close} autoFocus onClick={() => dialog.current?.close()} className="grid size-11 cursor-pointer place-items-center rounded-full text-[#536178] hover:bg-[#edf4ff] dark:text-slate-200 dark:hover:bg-slate-700"><Icon name="close"/></button>
-        </div>
-        {panel === 'profile' ? <p className="mt-3 text-[15px] leading-7 text-[#536178] dark:text-slate-300">{text.guest}</p> : (
-          <div className="mt-4 grid gap-5">
-            <PreferenceGroup label={text.language}>
-              {languages.map(({ id, label }) => <PreferenceButton key={id} active={language === id} onClick={() => switchLanguage(id)} lang={id} font={id === 'hi' ? 'font-hindi' : 'font-sans'}>{label}</PreferenceButton>)}
-            </PreferenceGroup>
-            <PreferenceGroup label={text.appearance}>
-              {themes.map((id) => <PreferenceButton key={id} active={theme === id} onClick={() => setTheme(id)}><Icon name={id} className="size-[17px]"/>{text[id]}</PreferenceButton>)}
-            </PreferenceGroup>
+                        <span
+                          aria-hidden="true"
+                          className="mx-0.5 h-3.5 w-px bg-slate-200 dark:bg-white/[0.09]"
+                        />
+
+                        <button
+                          type="button"
+                          aria-pressed={msg.feedback?.rating === 'up'}
+                          aria-label={text.like}
+                          title={text.like}
+                          onClick={() => handleLikeMessage(msg, msgIndex)}
+                          className={`inline-flex size-7 cursor-pointer items-center justify-center rounded-lg transition-[transform,color,background-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-95 ${
+                            msg.feedback?.rating === 'up'
+                              ? 'bg-emerald-500/12 text-emerald-700 ring-1 ring-inset ring-emerald-500/30 dark:bg-emerald-400/15 dark:text-emerald-300 dark:ring-emerald-400/30'
+                              : 'text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/[0.08] dark:hover:text-slate-100'
+                          }`}
+                        >
+                          <Icon name="thumbUp" className="size-3.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          aria-pressed={msg.feedback?.rating === 'down'}
+                          aria-expanded={
+                            dislikeDraft?.chatId === activeThread?.id &&
+                            dislikeDraft?.msgId === msg.id
+                          }
+                          aria-controls={`feedback-panel-${msg.id}`}
+                          aria-label={text.dislike}
+                          title={text.dislike}
+                          onClick={() => handleDislikeClick(msg)}
+                          className={`inline-flex size-7 cursor-pointer items-center justify-center rounded-lg transition-[transform,color,background-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-95 ${
+                            msg.feedback?.rating === 'down'
+                              ? 'bg-rose-500/12 text-rose-700 ring-1 ring-inset ring-rose-500/30 dark:bg-rose-400/15 dark:text-rose-300 dark:ring-rose-400/30'
+                              : 'text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/[0.08] dark:hover:text-slate-100'
+                          }`}
+                        >
+                          <Icon name="thumbDown" className="size-3.5" />
+                        </button>
+                      </div>
+
+                      <FeedbackPanel
+                        panelId={`feedback-panel-${msg.id}`}
+                        isOpen={
+                          dislikeDraft?.chatId === activeThread?.id &&
+                          dislikeDraft?.msgId === msg.id
+                        }
+                        confirmationText={
+                          feedbackNotice?.chatId === activeThread?.id &&
+                          feedbackNotice?.msgId === msg.id
+                            ? feedbackNotice.message
+                            : undefined
+                        }
+                        replyLanguage={resolveMessageFeedbackLanguage(
+                          activeThread.messages,
+                          msgIndex,
+                          msg,
+                          language,
+                        )}
+                        selectedReasons={
+                          dislikeDraft?.chatId === activeThread?.id &&
+                          dislikeDraft?.msgId === msg.id
+                            ? dislikeDraft.reasons
+                            : []
+                        }
+                        comment={
+                          dislikeDraft?.chatId === activeThread?.id &&
+                          dislikeDraft?.msgId === msg.id
+                            ? dislikeDraft.comment
+                            : ''
+                        }
+                        onToggleReason={handleToggleDislikeReason}
+                        onCommentChange={(value) =>
+                          setDislikeDraft((current) =>
+                            current && current.msgId === msg.id
+                              ? { ...current, comment: value }
+                              : current,
+                          )
+                        }
+                        onSubmit={() => handleDislikeSubmit(msg, msgIndex, false)}
+                        onSkip={() => handleDislikeSubmit(msg, msgIndex, true)}
+                        onDismissNotice={() => clearFeedbackNotice(msg.id)}
+                      />
+                    </div>
+                  </div>
+                ),
+              )}
+
+              {isGenerating && (
+                <div className="qura-msg-in flex items-start gap-3">
+                  <div className="mt-1 grid size-8 shrink-0 place-items-center rounded-xl border border-slate-200/80 bg-white dark:border-white/[0.08] dark:bg-[#131822]">
+                    <img
+                      src="/qura-icon.png"
+                      alt="QURA AI"
+                      width={20}
+                      height={20}
+                      className="size-5 object-contain"
+                    />
+                  </div>
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="min-w-0 flex-1 rounded-3xl border border-slate-200/80 bg-white/95 p-5 dark:border-white/[0.08] dark:bg-[#131822]"
+                  >
+                    <div className="flex items-center gap-2.5 text-sm font-medium text-[#285cb5] dark:text-cyan-300">
+                      <span className="size-2 animate-pulse rounded-full bg-cyan-400" />
+                      {text.loading}
+                    </div>
+                    <div className="mt-3.5 grid gap-2.5">
+                      <div className="qura-shimmer-line h-3.5 w-3/4 rounded-full" />
+                      <div className="qura-shimmer-line h-3.5 w-1/2 rounded-full" />
+                      <div className="qura-shimmer-line mt-1 h-28 w-full rounded-2xl" />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div ref={threadEndRef} className="h-2" />
+            </div>
+
+            <div className="sticky bottom-0 z-10 bg-gradient-to-t from-[#f8fafc] via-[#f8fafc]/95 to-transparent pt-3 pb-3 dark:from-[#0b0f17] dark:via-[#0b0f17]/95">
+              {composer}
+              <div aria-live="polite">
+                {listening && (
+                  <p className="mt-2 flex items-center justify-center gap-2 text-xs font-semibold text-cyan-600 dark:text-cyan-300">
+                    <span className="size-2 animate-pulse rounded-full bg-cyan-400" />
+                    {text.listening}
+                  </p>
+                )}
+                {voiceNote && (
+                  <p className="mt-1.5 text-center text-xs text-slate-500 dark:text-slate-400">
+                    {voiceNote}
+                  </p>
+                )}
+              </div>
+            </div>
           </div>
         )}
+      </main>
+
+      <footer className="relative z-[1] py-3.5 text-center text-xs text-slate-500 dark:text-slate-400">
+        {text.footer}
+      </footer>
+
+      <dialog
+        ref={settingsDialog}
+        aria-labelledby="settings-panel-title"
+        onCancel={(event) => {
+          event.preventDefault()
+          setSettingsOpen(false)
+        }}
+        onClick={(event) => {
+          if (event.target === settingsDialog.current) setSettingsOpen(false)
+        }}
+        className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-[420px] rounded-3xl border border-slate-200/80 bg-white p-0 text-[#182236] shadow-xl backdrop:bg-slate-950/55 dark:border-white/[0.08] dark:bg-[#131822] dark:text-slate-100 dark:backdrop:bg-black/65"
+      >
+        <div className="p-6">
+          <div className="flex items-center justify-between gap-4">
+            <h2 id="settings-panel-title" className="text-xl font-bold">
+              {text.settings}
+            </h2>
+            <button
+              type="button"
+              aria-label={text.close}
+              onClick={() => setSettingsOpen(false)}
+              className="grid size-10 cursor-pointer place-items-center rounded-full text-slate-500 transition-colors duration-150 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/[0.08]"
+            >
+              <Icon name="close" />
+            </button>
+          </div>
+          <div className="mt-4 grid gap-5">
+            <PreferenceGroup label={text.language}>
+              {languages.map(({ id, label }) => (
+                <PreferenceButton
+                  key={id}
+                  active={language === id}
+                  onClick={() => switchLanguage(id)}
+                  lang={id}
+                  font={id === 'hi' ? 'font-hindi' : 'font-sans'}
+                >
+                  {label}
+                </PreferenceButton>
+              ))}
+            </PreferenceGroup>
+            <PreferenceGroup label={text.appearance}>
+              {themes.map((id) => (
+                <PreferenceButton
+                  key={id}
+                  active={theme === id}
+                  onClick={() => selectTheme(id)}
+                >
+                  <Icon name={id} className="size-[17px]" />
+                  {text[id]}
+                </PreferenceButton>
+              ))}
+            </PreferenceGroup>
+          </div>
+        </div>
       </dialog>
+
+      <HistoryDrawer
+        open={historyOpen}
+        threads={threads}
+        activeChatId={activeChatId}
+        cloudSyncActive={cloudSyncActive}
+        language={language}
+        onSelect={selectThread}
+        onNewChat={startNewChat}
+        onDelete={removeThread}
+        onClose={() => setHistoryOpen(false)}
+      />
+
+      <AuthModal
+        open={authOpen}
+        user={authUser}
+        language={language}
+        theme={theme}
+        onClose={() => setAuthOpen(false)}
+      />
     </div>
   )
 }

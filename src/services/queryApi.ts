@@ -1,0 +1,490 @@
+import { buildChatReply, resolveReplyLanguage } from '@/lib/intentRouter'
+import type {
+  ChatExecutionOutcome,
+  ChatMessageMode,
+  FeedbackRating,
+  Language,
+  QueryCraftResponse,
+  QueryDataRow,
+  QueryExecutionOutcome,
+  RecommendedChartType,
+} from '@/types/query'
+
+const VALID_CHART_TYPES: ReadonlySet<RecommendedChartType> = new Set([
+  'bar',
+  'line',
+  'pie',
+  'none',
+])
+
+const MUTATING_INTENT_RE =
+  /\b(drop|delete|truncate|insert|update|alter|create|replace|grant|revoke|exec|execute|outfile|dumpfile)\b/i
+
+export class QueryApiError extends Error {
+  readonly isGuardrailError: boolean
+
+  constructor(message: string, isGuardrailError = false) {
+    super(message)
+    this.name = 'QueryApiError'
+    this.isGuardrailError = isGuardrailError
+  }
+}
+
+export function getApiBaseUrl(): string {
+  return (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '')
+}
+
+export function resolveQueryEndpoint(): string {
+  const baseUrl = getApiBaseUrl()
+  return baseUrl ? `${baseUrl}/api/query` : '/api/query'
+}
+
+export function resolveChatEndpoint(): string | null {
+  const baseUrl = getApiBaseUrl()
+  return baseUrl ? `${baseUrl}/api/chat` : null
+}
+
+export interface FeedbackSubmissionPayload {
+  chatId: string
+  messageId: string
+  rating: FeedbackRating
+  reasons?: string[]
+  comment?: string
+  mode: ChatMessageMode
+  question?: string
+  sql?: string
+  updatedAt: number
+}
+
+export function resolveFeedbackEndpoint(): string | null {
+  const baseUrl = getApiBaseUrl()
+  return baseUrl ? `${baseUrl}/api/feedback` : null
+}
+
+export function submitFeedbackNonBlocking(payload: FeedbackSubmissionPayload): void {
+  const endpoint = resolveFeedbackEndpoint()
+  if (!endpoint) return
+
+  const controller = new AbortController()
+  const timerId = window.setTimeout(() => controller.abort(), 5_000)
+
+  try {
+    void fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      keepalive: true,
+      signal: controller.signal,
+    })
+      .catch(() => {
+        // Silent fallback: feedback is already persisted locally and in Firestore.
+      })
+      .finally(() => {
+        window.clearTimeout(timerId)
+      })
+  } catch {
+    window.clearTimeout(timerId)
+  }
+}
+
+export function normalizeQueryResponse(raw: unknown): QueryCraftResponse {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Invalid QURA AI response payload.')
+  }
+
+  const outer = raw as Record<string, unknown>
+  const record =
+    !('summary' in outer) &&
+    !('sql' in outer) &&
+    outer.result &&
+    typeof outer.result === 'object' &&
+    !Array.isArray(outer.result)
+      ? (outer.result as Record<string, unknown>)
+      : outer
+  const rawChart =
+    typeof record.recommended_chart === 'string'
+      ? record.recommended_chart.trim().toLowerCase()
+      : 'none'
+  const recommendedChart: RecommendedChartType = VALID_CHART_TYPES.has(
+    rawChart as RecommendedChartType,
+  )
+    ? (rawChart as RecommendedChartType)
+    : 'none'
+
+  const rawData = Array.isArray(record.data) ? record.data : []
+  const data: QueryDataRow[] = rawData.filter(
+    (item): item is QueryDataRow =>
+      Boolean(item) && typeof item === 'object' && !Array.isArray(item),
+  )
+
+  return {
+    engine: 'QURA AI',
+    summary: typeof record.summary === 'string' ? record.summary.trim() : '',
+    recommended_chart: recommendedChart,
+    data,
+    sql: typeof record.sql === 'string' ? record.sql.trim() : '',
+  }
+}
+
+function assertSafeMockQuestion(question: string, language: Language): void {
+  if (MUTATING_INTENT_RE.test(question)) {
+    throw new QueryApiError(
+      language === 'hi'
+        ? 'सुरक्षा नियम: केवल रीड-ओनली SELECT विश्लेषण क्वेरी ही चलाई जा सकती हैं।'
+        : 'Read-only SQL guardrail blocked this request: only safe SELECT analytics queries are permitted.',
+      true,
+    )
+  }
+}
+
+function buildMockResponse(question: string, language: Language): QueryCraftResponse {
+  const q = question.toLowerCase()
+
+  if (
+    q.includes('trend') ||
+    q.includes('month') ||
+    q.includes('timeline') ||
+    q.includes('date') ||
+    q.includes('मासिक') ||
+    q.includes('ट्रेंड') ||
+    q.includes('बिक्री') ||
+    q.includes('sales')
+  ) {
+    return {
+      engine: 'QURA AI',
+      summary:
+        language === 'hi'
+          ? 'जनवरी से मार्च 2026 के बीच कुल भुगतान ₹1,90,000 से बढ़कर ₹2,45,000 हो गया। फरवरी और मार्च दोनों में ₹2,45,000 की समान मासिक बिक्री दर्ज हुई।'
+          : 'Monthly showroom revenue climbed from 190,000 in January 2026 (2 orders) to 245,000 in both February and March 2026 (3 orders each).',
+      recommended_chart: 'line',
+      data: [
+        { order_month: '2026-01', total_revenue: 190000, order_count: 2 },
+        { order_month: '2026-02', total_revenue: 245000, order_count: 3 },
+        { order_month: '2026-03', total_revenue: 245000, order_count: 3 },
+      ],
+      sql: "SELECT DATE_FORMAT(o.Order_Date, '%Y-%m') AS order_month, SUM(p.Amount) AS total_revenue, COUNT(o.Order_Id) AS order_count FROM orders o JOIN payments p ON o.Order_Id = p.Order_Id GROUP BY order_month ORDER BY order_month ASC",
+    }
+  }
+
+  if (
+    q.includes('share') ||
+    q.includes('payment') ||
+    q.includes('status') ||
+    q.includes('mode') ||
+    q.includes('distribution') ||
+    q.includes('breakdown') ||
+    q.includes('शेयर') ||
+    q.includes('पेमेंट') ||
+    q.includes('भुगतान') ||
+    q.includes('स्टेटस')
+  ) {
+    return {
+      engine: 'QURA AI',
+      summary:
+        language === 'hi'
+          ? 'कुल 8 भुगतानों में 4 ऑर्डर Paid (₹2,50,000), 2 ऑर्डर EMI (₹2,40,000), और 2 ऑर्डर Pending (₹1,90,000) स्थिति में हैं।'
+          : 'Out of 8 showroom payments, Paid accounts for 4 transactions (250,000), while EMI and Pending account for 2 each (240,000 and 190,000).',
+      recommended_chart: 'pie',
+      data: [
+        { Status: 'Paid', total_amount: 250000, payment_count: 4 },
+        { Status: 'EMI', total_amount: 240000, payment_count: 2 },
+        { Status: 'Pending', total_amount: 190000, payment_count: 2 },
+      ],
+      sql: 'SELECT Status, SUM(Amount) AS total_amount, COUNT(*) AS payment_count FROM payments GROUP BY Status ORDER BY total_amount DESC',
+    }
+  }
+
+  if (
+    q.includes('customer') ||
+    q.includes('indore') ||
+    q.includes('list') ||
+    q.includes('directory') ||
+    q.includes('employee') ||
+    q.includes('ग्राहक') ||
+    q.includes('सूची') ||
+    q.includes('कर्मचारी')
+  ) {
+    return {
+      engine: 'QURA AI',
+      summary:
+        language === 'hi'
+          ? 'इंदौर शोरूम में कुल 5 प्रमुख ग्राहक रिकॉर्ड दिखाए जा रहे हैं जिनमें विजय नगर, पलासिया, राऊ, स्कीम नं. 78 और बंगाली स्क्वायर क्षेत्र शामिल हैं।'
+          : 'Showing 5 showroom customer records from Indore across Vijay Nagar, Palasia, Rau, Scheme no. 78, and Bengali Square.',
+      recommended_chart: 'none',
+      data: [
+        {
+          Customer_Id: 101,
+          Customer_name: 'Rahul Sharma',
+          City: 'Indore',
+          Address: 'Vijay nagar',
+          Email: 'rahul.sharma@gmail.com',
+        },
+        {
+          Customer_Id: 102,
+          Customer_name: 'Aman Verma',
+          City: 'Indore',
+          Address: 'Palasia',
+          Email: 'aman.verma@gmail.com',
+        },
+        {
+          Customer_Id: 103,
+          Customer_name: 'Priya Singh',
+          City: 'Indore',
+          Address: 'Rau',
+          Email: 'priya.singh@gmail.com',
+        },
+        {
+          Customer_Id: 104,
+          Customer_name: 'Vikas Jain',
+          City: 'Indore',
+          Address: 'Scheme no. 78',
+          Email: 'vikas.jain@gmail.com',
+        },
+        {
+          Customer_Id: 105,
+          Customer_name: 'Neha Patel',
+          City: 'Indore',
+          Address: 'Bengali Square',
+          Email: 'neha.patel@gmail.com',
+        },
+      ],
+      sql: 'SELECT Customer_Id, Customer_name, City, Address, Email FROM customers ORDER BY Customer_Id ASC LIMIT 5',
+    }
+  }
+
+  if (
+    q.includes('brand') ||
+    q.includes('company') ||
+    q.includes('average') ||
+    q.includes('avg') ||
+    q.includes('ब्रांड') ||
+    q.includes('कंपनी')
+  ) {
+    return {
+      engine: 'QURA AI',
+      summary:
+        language === 'hi'
+          ? 'औसत कार कीमत में Bugatti ($1,533,333) सबसे ऊपर है, उसके बाद Ferrari ($325,000) और Mercedes-Benz ($150,000) आते हैं।'
+          : 'Bugatti leads catalog average pricing at $1,533,333, followed by Ferrari ($325,000) and Mercedes-Benz ($150,000).',
+      recommended_chart: 'bar',
+      data: [
+        { Company: 'Bugatti', avg_price_usd: 1533333, models: 3 },
+        { Company: 'Ferrari', avg_price_usd: 325000, models: 4 },
+        { Company: 'Mercedes-Benz', avg_price_usd: 150000, models: 6 },
+        { Company: 'Porsche', avg_price_usd: 120000, models: 4 },
+        { Company: 'BMW', avg_price_usd: 122000, models: 5 },
+      ],
+      sql: 'SELECT Company, ROUND(AVG(`Price($)`), 0) AS avg_price_usd, COUNT(*) AS models FROM cars GROUP BY Company ORDER BY avg_price_usd DESC LIMIT 5',
+    }
+  }
+
+  return {
+    engine: 'QURA AI',
+    summary:
+      language === 'hi'
+        ? 'इन्वेंटरी में सबसे महंगी कार Bugatti Ciron ($3,500,000 / 1,800 HP) है, जिसके बाद Centodieci ($900,000) और Ferrari SF90 ($500,000) हैं।'
+        : 'Bugatti Ciron tops the showroom inventory at $3,500,000 (1,800 HP), followed by Centodieci ($900,000) and Ferrari SF90 ($500,000).',
+    recommended_chart: 'bar',
+    data: [
+      { Car_Name: 'Ciron', Company: 'Bugatti', 'Price($)': 3500000, 'Power(HP)': 1800 },
+      { Car_Name: 'Centodieci', Company: 'Bugatti', 'Price($)': 900000, 'Power(HP)': 1600 },
+      { Car_Name: 'SF90', Company: 'Ferrari', 'Price($)': 500000, 'Power(HP)': 1000 },
+      { Car_Name: '812 Superfast', Company: 'Ferrari', 'Price($)': 350000, 'Power(HP)': 789 },
+      { Car_Name: 'Maybach S-Class', Company: 'Mercedes-Benz', 'Price($)': 250000, 'Power(HP)': 528 },
+    ],
+    sql: 'SELECT Car_Name, Company, `Price($)`, `Power(HP)` FROM cars ORDER BY `Price($)` DESC LIMIT 5',
+  }
+}
+
+export async function executeQuery(
+  question: string,
+  options: {
+    language?: Language
+    signal?: AbortSignal
+    forceMock?: boolean
+  } = {},
+): Promise<QueryExecutionOutcome> {
+  const trimmed = question.trim()
+  const language = options.language ?? 'en'
+
+  if (!trimmed) {
+    throw new QueryApiError(
+      language === 'hi'
+        ? 'कृपया कोई प्रश्न दर्ज करें।'
+        : 'Please enter a showroom analytics question.',
+    )
+  }
+
+  assertSafeMockQuestion(trimmed, language)
+
+  if (options.forceMock) {
+    return {
+      response: buildMockResponse(trimmed, language),
+      source: 'mock',
+      isMock: true,
+      fallbackReason: 'Demo mode active',
+    }
+  }
+
+  const endpoint = resolveQueryEndpoint()
+  const timeoutController = new AbortController()
+  const timerId = window.setTimeout(() => timeoutController.abort(), 25_000)
+
+  const abortFromCaller = () => timeoutController.abort()
+  options.signal?.addEventListener('abort', abortFromCaller, { once: true })
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: trimmed }),
+      signal: timeoutController.signal,
+    })
+
+    const contentType = res.headers.get('content-type') ?? ''
+    if (res.status === 400 || res.status === 403 || res.status === 422) {
+      let detail = `Request rejected by backend guardrail (HTTP ${res.status}).`
+      if (contentType.includes('application/json')) {
+        const errPayload = (await res.json()) as Record<string, unknown>
+        const errText =
+          errPayload.detail ?? errPayload.message ?? errPayload.error
+        if (typeof errText === 'string' && errText.trim()) {
+          detail = errText.trim()
+        }
+      }
+      throw new QueryApiError(detail, true)
+    }
+
+    if (!res.ok || !contentType.includes('application/json')) {
+      return {
+        response: buildMockResponse(trimmed, language),
+        source: 'mock',
+        isMock: true,
+        fallbackReason: `Backend returned HTTP ${res.status}`,
+      }
+    }
+
+    const payload: unknown = await res.json()
+    const payloadObj =
+      payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null
+    const backendIsMock =
+      payloadObj?.isMock === true || payloadObj?.is_mock === true
+
+    return {
+      response: normalizeQueryResponse(payload),
+      source: backendIsMock ? 'mock' : 'live',
+      isMock: backendIsMock,
+    }
+  } catch (error) {
+    if (error instanceof QueryApiError) {
+      throw error
+    }
+    if (options.signal?.aborted) {
+      throw error
+    }
+
+    return {
+      response: buildMockResponse(trimmed, language),
+      source: 'mock',
+      isMock: true,
+      fallbackReason: 'Backend offline — using typed QURA AI mock response',
+    }
+  } finally {
+    window.clearTimeout(timerId)
+    options.signal?.removeEventListener('abort', abortFromCaller)
+  }
+}
+
+function extractChatReplyText(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null
+  const record = payload as Record<string, unknown>
+  for (const key of ['reply', 'summary', 'message', 'response', 'text']) {
+    const val = record[key]
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim()
+    }
+  }
+  return null
+}
+
+export async function executeChat(
+  prompt: string,
+  options: {
+    language?: Language
+    signal?: AbortSignal
+  } = {},
+): Promise<ChatExecutionOutcome> {
+  const trimmed = prompt.trim()
+  const language = options.language ?? 'en'
+  const fallbackReply = buildChatReply(trimmed, language)
+  const endpoint = resolveChatEndpoint()
+
+  if (!trimmed || !endpoint) {
+    return {
+      reply: fallbackReply,
+      source: 'mock',
+      isMock: true,
+    }
+  }
+
+  const timeoutController = new AbortController()
+  const timerId = window.setTimeout(() => timeoutController.abort(), 6_000)
+
+  const abortFromCaller = () => timeoutController.abort()
+  options.signal?.addEventListener('abort', abortFromCaller, { once: true })
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: trimmed,
+        question: trimmed,
+        language: resolveReplyLanguage(trimmed, language),
+      }),
+      signal: timeoutController.signal,
+    })
+
+    const contentType = res.headers.get('content-type') ?? ''
+    if (!res.ok || !contentType.includes('application/json')) {
+      return {
+        reply: fallbackReply,
+        source: 'mock',
+        isMock: true,
+      }
+    }
+
+    const payload: unknown = await res.json()
+    const reply = extractChatReplyText(payload)
+    if (!reply) {
+      return {
+        reply: fallbackReply,
+        source: 'mock',
+        isMock: true,
+      }
+    }
+
+    const payloadObj =
+      payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null
+    const backendIsMock =
+      payloadObj?.isMock === true || payloadObj?.is_mock === true
+
+    return {
+      reply,
+      source: backendIsMock ? 'mock' : 'live',
+      isMock: backendIsMock,
+    }
+  } catch (error) {
+    if (options.signal?.aborted) {
+      throw error
+    }
+    return {
+      reply: fallbackReply,
+      source: 'mock',
+      isMock: true,
+    }
+  } finally {
+    window.clearTimeout(timerId)
+    options.signal?.removeEventListener('abort', abortFromCaller)
+  }
+}
