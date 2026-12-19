@@ -1,0 +1,299 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Devanagari:wght@400;500;600;700;800&display=swap');
+@import 'tailwindcss';
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+  --font-sans: 'Inter', 'Noto Sans Devanagari', sans-serif;
+  --font-hindi: 'Noto Sans Devanagari', 'Inter', sans-serif;
+}
+
+@keyframes qura-aurora-drift {
+  0% {
+    transform: translate3d(-2%, -1%, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(2%, 1.5%, 0) scale(1.04);
+  }
+  100% {
+    transform: translate3d(-1%, 2%, 0) scale(1.01);
+  }
+}
+
+@keyframes qura-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes qura-icon-sheen {
+  0% {
+    opacity: 0;
+    transform: translateX(-140%) skewX(-22deg);
+  }
+  30% {
+    opacity: 0.65;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(180%) skewX(-22deg);
+  }
+}
+
+@keyframes qura-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes qura-border-sweep {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes qura-border-pulse {
+  0%,
+  100% {
+    opacity: 0.48;
+  }
+  50% {
+    opacity: 0.92;
+  }
+}
+
+@keyframes qura-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes qura-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    @apply bg-[#f8fafc] text-[#182236] transition-colors duration-200 dark:bg-[#0b0f17] dark:text-slate-100;
+  }
+
+  :where(a, button, input, select, textarea, summary, [role='button'], [role='tab']):focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      scroll-behavior: auto !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+.qura-aurora {
+  animation: qura-aurora-drift 12s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+.qura-enter {
+  animation: qura-fade-up 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.qura-enter-delay-1 {
+  animation-delay: 55ms;
+}
+
+.qura-enter-delay-2 {
+  animation-delay: 110ms;
+}
+
+.qura-enter-delay-3 {
+  animation-delay: 165ms;
+}
+
+.qura-msg-in {
+  animation: qura-fade-up 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.qura-sheen::after {
+  content: '';
+  position: absolute;
+  inset: -15% 0;
+  width: 55%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.55) 50%,
+    transparent 100%
+  );
+  animation: qura-icon-sheen 900ms cubic-bezier(0.22, 1, 0.36, 1) 140ms 1 both;
+}
+
+.qura-shimmer-line {
+  background: linear-gradient(
+    90deg,
+    rgba(148, 163, 184, 0.14) 25%,
+    rgba(34, 211, 238, 0.22) 50%,
+    rgba(148, 163, 184, 0.14) 75%
+  );
+  background-size: 200% 100%;
+  animation: qura-shimmer 1.5s ease-in-out infinite;
+}
+
+.qura-composer-shell {
+  position: relative;
+  border-radius: 1.5rem;
+  padding: 1.5px;
+  isolation: isolate;
+}
+
+.qura-composer-shell::before,
+.qura-composer-shell::after {
+  content: '';
+  position: absolute;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    rgba(34, 211, 238, 0.58),
+    rgba(59, 130, 246, 0.56),
+    rgba(129, 140, 248, 0.56),
+    rgba(236, 72, 153, 0.48),
+    rgba(34, 211, 238, 0.58)
+  );
+  background-size: 260% 260%;
+  opacity: 0;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.qura-composer-shell::before {
+  inset: 0;
+  z-index: 0;
+}
+
+.qura-composer-shell::after {
+  inset: -4px;
+  z-index: -1;
+  filter: blur(11px);
+}
+
+.qura-composer-shell:hover::before,
+.qura-composer-shell:focus-within::before {
+  opacity: 0.92;
+  animation: qura-border-sweep 5.2s linear infinite;
+}
+
+.qura-composer-shell:hover::after,
+.qura-composer-shell:focus-within::after {
+  opacity: 0.28;
+  animation: qura-border-sweep 5.2s linear infinite;
+}
+
+.qura-composer-shell[data-loading='true']::before {
+  opacity: 1;
+  animation:
+    qura-border-sweep 3.2s linear infinite,
+    qura-border-pulse 1.8s ease-in-out infinite;
+}
+
+.qura-composer-shell[data-loading='true']::after {
+  opacity: 0.38;
+  animation:
+    qura-border-sweep 3.2s linear infinite,
+    qura-border-pulse 1.8s ease-in-out infinite;
+}
+
+.qura-modal-dialog[open] {
+  animation: qura-modal-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.qura-modal-dialog[open]::backdrop {
+  animation: qura-backdrop-in 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.qura-modal-dialog[data-closing='true'] {
+  opacity: 0;
+  transform: translateY(4px) scale(0.97);
+  transition:
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.qura-modal-dialog[data-closing='true']::backdrop {
+  opacity: 0;
+  transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.qura-thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.32) transparent;
+}
+
+.qura-thin-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.qura-thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.qura-thin-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.32);
+  border-radius: 9999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qura-aurora,
+  .qura-shimmer-line,
+  .qura-composer-shell::before,
+  .qura-composer-shell::after,
+  .qura-modal-dialog[open],
+  .qura-modal-dialog[open]::backdrop {
+    animation: none;
+  }
+
+  .qura-enter,
+  .qura-msg-in {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+
+  .qura-sheen::after {
+    display: none;
+  }
+}
