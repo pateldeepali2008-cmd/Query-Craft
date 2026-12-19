@@ -121,7 +121,17 @@ pnpm run build
 
 ---
 
-## 7. Team Integration & Security Notes
+## 7. Screenshots
+
+| Home & Quick Prompts | Live Analytics & Exports |
+| :---: | :---: |
+| ![QURA AI Home](docs/screenshots/landing_ui.png) | ![Top 5 Cars Chart](docs/screenshots/top_5_cars_chart.png) |
+
+| Read-Only SQL Guardrail | Firebase Authentication |
+| :---: | :---: |
+| ![SQL Guardrail Block](docs/screenshots/sql_guardrail_block.png) | ![Firebase Auth Profile](docs/screenshots/firebase_auth_profile.png) |
+
+## 8. Team Integration & Security Notes
 
 - **Backend / API:** Return clean HTTP `400`/`500` responses for `AIAnalystError` and `ValueError`; keep CORS configured for the frontend origin.
 - **Frontend / Auth:** Default active chart tab to `response.recommended_chart`, support CSV/PDF export, and sync threads via Firebase Auth + Cloud Firestore.
