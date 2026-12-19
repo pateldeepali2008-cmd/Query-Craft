@@ -1,0 +1,10 @@
+{
+  "description": "Ask questions in Hindi about sales, market trends, business news, and profits to quickly find useful insights for your business.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
