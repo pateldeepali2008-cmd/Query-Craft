@@ -182,6 +182,14 @@ const REPORT_STYLES = `
   tr {
     break-inside: avoid;
   }
+  .report-footer {
+    margin-top: 22px;
+    padding-top: 10px;
+    border-top: 1px solid #e2e8f0;
+    font-size: 11px;
+    color: #64748b;
+    text-align: center;
+  }
   @media print {
     @page {
       size: auto;
@@ -262,7 +270,7 @@ export function buildExportFilename(
     .replace(/[^\p{L}\p{N}_-]+/gu, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 60)
-  const slug = cleaned || 'qura-ai-showroom-report'
+  const slug = cleaned || 'qura-ai-analytics-report'
   const suffix = ext === 'csv' && isMock ? '-demo-mock' : ''
   return `${slug}${suffix}.${ext}`
 }
@@ -457,7 +465,7 @@ function populateReportDocument(
   const promptText = cleanReportText(
     options.prompt?.trim() ||
       options.filenameBase?.trim() ||
-      (isHi ? 'शोरूम डेटा विश्लेषण' : 'Showroom analytics query'),
+      (isHi ? 'डेटा विश्लेषण' : 'Analytics query'),
   )
   shell.appendChild(
     createTextSection(
@@ -547,6 +555,12 @@ function populateReportDocument(
   }
 
   shell.appendChild(tableSection)
+
+  const reportFooter = doc.createElement('footer')
+  reportFooter.className = 'report-footer'
+  reportFooter.textContent = 'Powered by QURA AI · Query-Craft'
+  shell.appendChild(reportFooter)
+
   doc.body.appendChild(shell)
 
   return { printButton, closeButton, sqlToggle, sqlSection }

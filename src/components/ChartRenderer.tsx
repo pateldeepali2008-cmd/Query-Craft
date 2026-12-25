@@ -100,7 +100,7 @@ const chartCopy = {
     },
     metric: 'Metric',
     rows: 'rows',
-    noData: 'No matching records were returned from the showroom database.',
+    noData: 'No matching records were returned from the database.',
     notChartable:
       'This result does not contain a numeric metric suitable for plotting. Inspect Table or SQL view.',
     negativePie:

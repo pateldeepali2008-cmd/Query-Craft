@@ -1,13 +1,17 @@
+import { getAuthIdToken } from '@/lib/firebaseAuth'
 import { buildChatReply, resolveReplyLanguage } from '@/lib/intentRouter'
 import type {
   ChatExecutionOutcome,
   ChatMessageMode,
+  DatasetTarget,
   FeedbackRating,
   Language,
   QueryCraftResponse,
   QueryDataRow,
   QueryExecutionOutcome,
   RecommendedChartType,
+  UploadWorkspaceResponse,
+  UsageQuotaStatus,
 } from '@/types/query'
 
 const VALID_CHART_TYPES: ReadonlySet<RecommendedChartType> = new Set([
@@ -22,11 +26,21 @@ const MUTATING_INTENT_RE =
 
 export class QueryApiError extends Error {
   readonly isGuardrailError: boolean
+  readonly isQuotaError: boolean
+  readonly isUploadRequired: boolean
+  readonly statusCode?: number
 
-  constructor(message: string, isGuardrailError = false) {
+  constructor(
+    message: string,
+    isGuardrailError = false,
+    options: { isQuotaError?: boolean; isUploadRequired?: boolean; statusCode?: number } = {},
+  ) {
     super(message)
     this.name = 'QueryApiError'
     this.isGuardrailError = isGuardrailError
+    this.isQuotaError = Boolean(options.isQuotaError)
+    this.isUploadRequired = Boolean(options.isUploadRequired)
+    this.statusCode = options.statusCode
   }
 }
 
@@ -34,9 +48,33 @@ export function getApiBaseUrl(): string {
   return (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '')
 }
 
-export function resolveQueryEndpoint(): string {
+async function buildAuthorizedHeaders(
+  extra: Record<string, string> = {},
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...extra }
+  const idToken = await getAuthIdToken()
+  if (idToken) {
+    headers.Authorization = `Bearer ${idToken}`
+  }
+  return headers
+}
+
+export function resolveQueryEndpoint(dataset: DatasetTarget = 'workspace'): string {
   const baseUrl = getApiBaseUrl()
+  if (dataset === 'showroom') {
+    return baseUrl ? `${baseUrl}/api/showroom/query` : '/api/showroom/query'
+  }
   return baseUrl ? `${baseUrl}/api/query` : '/api/query'
+}
+
+export function resolveUploadEndpoint(): string {
+  const baseUrl = getApiBaseUrl()
+  return baseUrl ? `${baseUrl}/upload` : '/upload'
+}
+
+export function resolveUsageEndpoint(): string {
+  const baseUrl = getApiBaseUrl()
+  return baseUrl ? `${baseUrl}/usage` : '/usage'
 }
 
 export function resolveChatEndpoint(): string | null {
@@ -296,37 +334,119 @@ function buildMockResponse(question: string, language: Language): QueryCraftResp
   }
 }
 
+export async function fetchUsageStatus(
+  signal?: AbortSignal,
+): Promise<UsageQuotaStatus | null> {
+  const endpoint = resolveUsageEndpoint()
+  const timeoutController = new AbortController()
+  const timerId = window.setTimeout(() => timeoutController.abort(), 5_000)
+
+  const abortFromCaller = () => timeoutController.abort()
+  signal?.addEventListener('abort', abortFromCaller, { once: true })
+
+  try {
+    const headers = await buildAuthorizedHeaders()
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      headers,
+      signal: timeoutController.signal,
+    })
+    const contentType = res.headers.get('content-type') ?? ''
+    if (!res.ok || !contentType.includes('application/json')) {
+      return null
+    }
+    const payload = (await res.json()) as UsageQuotaStatus
+    if (!payload || typeof payload !== 'object' || typeof payload.plan !== 'string') {
+      return null
+    }
+    return payload
+  } catch {
+    return null
+  } finally {
+    window.clearTimeout(timerId)
+    signal?.removeEventListener('abort', abortFromCaller)
+  }
+}
+
+export async function uploadWorkspaceFiles(
+  files: File[],
+  mode: 'replace' | 'append' = 'replace',
+): Promise<UploadWorkspaceResponse> {
+  if (files.length === 0) {
+    throw new QueryApiError('Please select at least one CSV or Excel file.')
+  }
+
+  const endpoint = resolveUploadEndpoint()
+  const formData = new FormData()
+  for (const file of files) {
+    formData.append('files', file, file.name)
+  }
+  formData.append('mode', mode)
+
+  const headers = await buildAuthorizedHeaders()
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: formData,
+  })
+
+  const contentType = res.headers.get('content-type') ?? ''
+  if (!res.ok) {
+    let detail = `Upload failed (HTTP ${res.status}).`
+    if (contentType.includes('application/json')) {
+      const errPayload = (await res.json()) as Record<string, unknown>
+      const errText = errPayload.detail ?? errPayload.message ?? errPayload.error
+      if (typeof errText === 'string' && errText.trim()) {
+        detail = errText.trim()
+      }
+    }
+    throw new QueryApiError(detail, false, {
+      isQuotaError: res.status === 429,
+      statusCode: res.status,
+    })
+  }
+
+  if (!contentType.includes('application/json')) {
+    throw new QueryApiError('Backend returned a non-JSON response during upload.')
+  }
+
+  return (await res.json()) as UploadWorkspaceResponse
+}
+
 export async function executeQuery(
   question: string,
   options: {
     language?: Language
     signal?: AbortSignal
     forceMock?: boolean
+    dataset?: DatasetTarget
   } = {},
 ): Promise<QueryExecutionOutcome> {
   const trimmed = question.trim()
   const language = options.language ?? 'en'
+  const dataset: DatasetTarget = options.dataset ?? 'workspace'
+  const isLegacyShowroom = dataset === 'showroom'
 
   if (!trimmed) {
     throw new QueryApiError(
       language === 'hi'
         ? 'कृपया कोई प्रश्न दर्ज करें।'
-        : 'Please enter a showroom analytics question.',
+        : 'Please enter a business analytics question.',
     )
   }
 
   assertSafeMockQuestion(trimmed, language)
 
-  if (options.forceMock) {
+  if (options.forceMock && isLegacyShowroom) {
     return {
       response: buildMockResponse(trimmed, language),
       source: 'mock',
       isMock: true,
-      fallbackReason: 'Demo mode active',
+      fallbackReason: 'Legacy Showroom Demo mode active',
     }
   }
 
-  const endpoint = resolveQueryEndpoint()
+  const endpoint = resolveQueryEndpoint(dataset)
   const timeoutController = new AbortController()
   const timerId = window.setTimeout(() => timeoutController.abort(), 25_000)
 
@@ -334,16 +454,32 @@ export async function executeQuery(
   options.signal?.addEventListener('abort', abortFromCaller, { once: true })
 
   try {
+    const headers = await buildAuthorizedHeaders({ 'Content-Type': 'application/json' })
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question: trimmed }),
+      headers,
+      body: JSON.stringify({ question: trimmed, dataset }),
       signal: timeoutController.signal,
     })
 
     const contentType = res.headers.get('content-type') ?? ''
-    if (res.status === 400 || res.status === 403 || res.status === 422) {
-      let detail = `Request rejected by backend guardrail (HTTP ${res.status}).`
+    if (res.status === 429) {
+      let detail =
+        language === 'hi'
+          ? 'दैनिक या मासिक प्रश्न सीमा पूरी हो गई है। जारी रखने के लिए Business Pro में अपग्रेड करें।'
+          : 'Prompt quota limit reached. Upgrade to Business Pro for 5,000 prompts/month.'
+      if (contentType.includes('application/json')) {
+        const errPayload = (await res.json()) as Record<string, unknown>
+        const errText = errPayload.detail ?? errPayload.message
+        if (typeof errText === 'string' && errText.trim()) {
+          detail = errText.trim()
+        }
+      }
+      throw new QueryApiError(detail, false, { isQuotaError: true, statusCode: 429 })
+    }
+
+    if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 422) {
+      let detail = `Request rejected by backend (HTTP ${res.status}).`
       if (contentType.includes('application/json')) {
         const errPayload = (await res.json()) as Record<string, unknown>
         const errText =
@@ -352,16 +488,31 @@ export async function executeQuery(
           detail = errText.trim()
         }
       }
-      throw new QueryApiError(detail, true)
+      const needsUpload = /upload\s+csv|no dataset|no uploaded/i.test(detail)
+      throw new QueryApiError(detail, res.status !== 401 && !needsUpload, {
+        isUploadRequired: needsUpload,
+        statusCode: res.status,
+      })
     }
 
     if (!res.ok || !contentType.includes('application/json')) {
-      return {
-        response: buildMockResponse(trimmed, language),
-        source: 'mock',
-        isMock: true,
-        fallbackReason: `Backend returned HTTP ${res.status}`,
+      if (isLegacyShowroom) {
+        return {
+          response: buildMockResponse(trimmed, language),
+          source: 'mock',
+          isMock: true,
+          fallbackReason: `Legacy Showroom Demo fallback (HTTP ${res.status})`,
+        }
       }
+      let detail = `Workspace query unavailable (HTTP ${res.status}). Upload a CSV/Excel file and verify backend settings.`
+      if (contentType.includes('application/json')) {
+        const errPayload = (await res.json()) as Record<string, unknown>
+        const errText = errPayload.detail ?? errPayload.message
+        if (typeof errText === 'string' && errText.trim()) {
+          detail = errText.trim()
+        }
+      }
+      throw new QueryApiError(detail, false, { statusCode: res.status })
     }
 
     const payload: unknown = await res.json()
@@ -382,13 +533,22 @@ export async function executeQuery(
     if (options.signal?.aborted) {
       throw error
     }
-
-    return {
-      response: buildMockResponse(trimmed, language),
-      source: 'mock',
-      isMock: true,
-      fallbackReason: 'Backend offline — using typed QURA AI mock response',
+    if (isLegacyShowroom) {
+      return {
+        response: buildMockResponse(trimmed, language),
+        source: 'mock',
+        isMock: true,
+        fallbackReason: 'Backend offline — using opted-in Legacy Showroom Demo',
+      }
     }
+
+    throw new QueryApiError(
+      language === 'hi'
+        ? 'अपनी CSV या Excel फ़ाइल पर सवाल पूछने के लिए पहले फ़ाइल अपलोड करें और FastAPI बैकएंड चालू रखें।'
+        : 'Upload a CSV or Excel file first and ensure the FastAPI backend is running to analyze your workspace data.',
+      false,
+      { isUploadRequired: true },
+    )
   } finally {
     window.clearTimeout(timerId)
     options.signal?.removeEventListener('abort', abortFromCaller)
@@ -434,9 +594,10 @@ export async function executeChat(
   options.signal?.addEventListener('abort', abortFromCaller, { once: true })
 
   try {
+    const headers = await buildAuthorizedHeaders({ 'Content-Type': 'application/json' })
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         message: trimmed,
         question: trimmed,

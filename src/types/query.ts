@@ -2,6 +2,51 @@ export type RecommendedChartType = 'bar' | 'line' | 'pie' | 'none'
 
 export type ChartViewTab = 'bar' | 'line' | 'pie' | 'table' | 'sql'
 
+export type PlanTier = 'free' | 'pro'
+
+export type DatasetTarget = 'auto' | 'workspace' | 'showroom'
+
+export interface WorkspaceTableSummary {
+  table_name: string
+  row_count: number
+  columns: string[]
+}
+
+export interface UsageQuotaStatus {
+  uid: string
+  auth_verified: boolean
+  plan: PlanTier
+  plan_label: string
+  price_inr: number
+  prompts_used: number
+  prompts_limit: number
+  prompts_remaining: number
+  prompt_window: 'day' | 'month'
+  files_used: number
+  files_limit: number | null
+  files_remaining: number | null
+  file_window: 'day' | 'month'
+  unlimited_files: boolean
+  workspace_ready: boolean
+  tables: WorkspaceTableSummary[]
+}
+
+export interface UploadIngestedItem {
+  filename: string
+  table_name: string
+  rows_added: number
+  total_rows: number
+  columns: string[]
+}
+
+export interface UploadWorkspaceResponse {
+  ok: boolean
+  uid: string
+  ingested: UploadIngestedItem[]
+  tables: WorkspaceTableSummary[]
+  usage: UsageQuotaStatus
+}
+
 export type QueryDataRow = Record<string, unknown>
 
 export interface QueryCraftResponse {

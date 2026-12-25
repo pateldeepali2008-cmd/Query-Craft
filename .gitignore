@@ -24,3 +24,6 @@ logs/
 __pycache__/
 *.pyc
 showroom_data.sql
+data/workspaces/
+
+Query-Craft/

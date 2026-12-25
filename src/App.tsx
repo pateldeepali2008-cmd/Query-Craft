@@ -10,6 +10,8 @@ import AuthModal from '@/components/AuthModal'
 import ChartRenderer from '@/components/ChartRenderer'
 import FeedbackPanel, { feedbackMessages } from '@/components/FeedbackPanel'
 import HistoryDrawer from '@/components/HistoryDrawer'
+import UpgradeModal from '@/components/UpgradeModal'
+import WorkspaceUploadPanel from '@/components/WorkspaceUploadPanel'
 import {
   createThreadId,
   createThreadTitle,
@@ -37,16 +39,20 @@ import {
 import {
   executeChat,
   executeQuery,
+  fetchUsageStatus,
   QueryApiError,
   resolveChatEndpoint,
   submitFeedbackNonBlocking,
 } from '@/services/queryApi'
 import type {
   ChatThread,
+  DatasetTarget,
   Language,
   MessageFeedback,
   PersistedChatMessage,
   Theme,
+  UploadWorkspaceResponse,
+  UsageQuotaStatus,
 } from '@/types/query'
 
 const paths = {
@@ -125,6 +131,12 @@ const paths = {
       <path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z" />
     </>
   ),
+  upload: (
+    <path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+  ),
+  sparkle: (
+    <path d="m12 3 1.9 5.2L19 10l-5.1 1.8L12 17l-1.9-5.2L5 10l5.1-1.8Z" />
+  ),
 }
 
 function Icon({
@@ -170,6 +182,15 @@ const languages = [
 const themes = ['light', 'dark'] as const
 const THEME_STORAGE_KEY = 'qura_theme_v1'
 const LANG_STORAGE_KEY = 'qura_lang_v1'
+const SHOWROOM_DEMO_STORAGE_KEY = 'qura_legacy_showroom_optin_v1'
+
+function getInitialShowroomOptIn(): boolean {
+  try {
+    return window.localStorage.getItem(SHOWROOM_DEMO_STORAGE_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
 
 function getInitialLanguage(): Language {
   try {
@@ -197,9 +218,9 @@ function getInitialTheme(): Theme {
 
 const copy = {
   hi: {
-    heading: 'शोरूम डेटा से पूछें।',
-    subtitle: 'रीड-ओनली SQL, चार्ट और जवाब।',
-    placeholder: 'बिक्री, कारों या रेवेन्यू के बारे में पूछें...',
+    heading: 'अपने बिज़नेस डेटा से पूछें।',
+    subtitle: 'CSV या Excel अपलोड करें — रीड-ओनली SQL, चार्ट और जवाब पाएं।',
+    placeholder: 'बिक्री, स्टॉक, फीस, रेवेन्यू या ट्रेंड के बारे में पूछें...',
     listening: 'सुन रहा हूँ...',
     language: 'भाषा',
     signIn: 'साइन इन',
@@ -211,8 +232,8 @@ const copy = {
     start: 'माइक्रोफ़ोन चालू करें',
     stop: 'माइक्रोफ़ोन बंद करें',
     search: 'विश्लेषण करें',
-    loading: 'क्वेरी बन रही है...',
-    footer: 'QURA AI — Talk Data. See Insights.',
+    loading: 'आपके डेटा का विश्लेषण हो रहा है...',
+    footer: 'Powered by QURA AI · Query-Craft',
     close: 'बंद करें',
     copyMessage: 'कॉपी करें',
     copied: 'कॉपी हो गया!',
@@ -220,6 +241,23 @@ const copy = {
     editPrompt: 'प्रॉम्प्ट संपादित करें',
     like: 'पसंद',
     dislike: 'नापसंद',
+    uploadData: 'CSV / Excel अपलोड करें',
+    uploadShort: 'डेटा',
+    upgrade: 'अपग्रेड',
+    datasetWorkspace: 'मेरा वर्कस्पेस',
+    datasetShowroom: 'लेगेसी शोरूम डेमो',
+    legacyDemoLabel: 'लेगेसी शोरूम डेमो',
+    legacyDemoHint: 'केवल ऑप्ट-इन करने पर ही नमूना ऑटो शोरूम डेटासेट दिखाएँ।',
+    enableLegacyDemo: 'लेगेसी शोरूम डेमो आज़माएँ',
+    uploadFirstTitle: 'शुरू करने के लिए अपनी CSV या Excel फ़ाइल अपलोड करें',
+    uploadFirstDesc: 'फ़ार्मेसी, रिटेल, थोक, कॉलेज या वित्त स्प्रेडशीट — तुरंत सुरक्षित SQL और चार्ट पाएं।',
+    uploadFirstError: 'पहले CSV या Excel फ़ाइल अपलोड करें (या लेगेसी शोरूम डेमो ऑप्ट-इन करें)।',
+    quotaLeft: (rem: number, lim: number) => `${rem}/${lim} शेष`,
+    quotaPro: (rem: number) => `Pro · ${rem.toLocaleString('en-IN')} शेष`,
+    quotaStatusLabel: (rem: number, lim: number) => `शेष प्रश्न कोटा: ${rem}/${lim}`,
+    planBillingTitle: 'प्लान और बिलिंग',
+    planBillingDesc: (planLabel: string) => `वर्तमान प्लान: ${planLabel}`,
+    planBillingAction: 'प्लान देखें',
     settings: 'सेटिंग्स',
     appearance: 'थीम',
     light: 'लाइट',
@@ -230,9 +268,9 @@ const copy = {
     failed: 'माइक्रोफ़ोन शुरू नहीं हो सका। आप अपना सवाल टाइप कर सकते हैं।',
   },
   en: {
-    heading: 'Ask showroom data.',
-    subtitle: 'Read-only SQL, charts, and answers.',
-    placeholder: 'Ask about sales, cars, or revenue...',
+    heading: 'Ask your business data.',
+    subtitle: 'Upload CSV or Excel — get read-only SQL, charts, and answers.',
+    placeholder: 'Ask about sales, inventory, fees, revenue, or trends...',
     listening: 'Listening...',
     language: 'Language',
     signIn: 'Sign In',
@@ -244,8 +282,8 @@ const copy = {
     start: 'Start microphone',
     stop: 'Stop microphone',
     search: 'Run analysis',
-    loading: 'Analyzing showroom data...',
-    footer: 'QURA AI — Talk Data. See Insights.',
+    loading: 'Analyzing your data...',
+    footer: 'Powered by QURA AI · Query-Craft',
     close: 'Close',
     copyMessage: 'Copy',
     copied: 'Copied!',
@@ -253,6 +291,23 @@ const copy = {
     editPrompt: 'Edit prompt',
     like: 'Like',
     dislike: 'Dislike',
+    uploadData: 'Upload CSV / Excel',
+    uploadShort: 'Data',
+    upgrade: 'Upgrade',
+    datasetWorkspace: 'My Workspace',
+    datasetShowroom: 'Legacy Showroom Demo',
+    legacyDemoLabel: 'Legacy Showroom Demo',
+    legacyDemoHint: 'Opt in manually to test with the built-in showroom dataset.',
+    enableLegacyDemo: 'Opt in to Legacy Showroom Demo',
+    uploadFirstTitle: 'Upload a CSV or Excel file to get started',
+    uploadFirstDesc: 'Works with pharmacy, wholesale, retail, college, and finance spreadsheets.',
+    uploadFirstError: 'Upload a CSV or Excel file first — no dataset is loaded in your workspace yet.',
+    quotaLeft: (rem: number, lim: number) => `${rem}/${lim} left`,
+    quotaPro: (rem: number) => `Pro · ${rem.toLocaleString('en-IN')} left`,
+    quotaStatusLabel: (rem: number, lim: number) => `Prompt quota: ${rem} of ${lim} remaining`,
+    planBillingTitle: 'Plan & Billing',
+    planBillingDesc: (planLabel: string) => `Current plan: ${planLabel}`,
+    planBillingAction: 'Manage plan',
     settings: 'Settings',
     appearance: 'Theme',
     light: 'Light',
@@ -264,7 +319,34 @@ const copy = {
   },
 } as const
 
-const showroomPrompts = [
+const genericBusinessPrompts = [
+  {
+    icon: 'sales',
+    color: 'bg-[#eaf2ff] text-[#225cc4] dark:bg-blue-950/80 dark:text-blue-200',
+    hi: 'रेवेन्यू के अनुसार टॉप 10 आइटम',
+    en: 'Top 10 by revenue',
+  },
+  {
+    icon: 'trend',
+    color: 'bg-[#e7f5ec] text-[#20723d] dark:bg-emerald-950/70 dark:text-emerald-200',
+    hi: 'मासिक बिक्री ट्रेंड',
+    en: 'Monthly sales trend',
+  },
+  {
+    icon: 'pie',
+    color: 'bg-[#fff5db] text-[#855602] dark:bg-amber-950/70 dark:text-amber-200',
+    hi: 'कैटेगरी के अनुसार शेयर',
+    en: 'Category breakdown',
+  },
+  {
+    icon: 'table',
+    color: 'bg-[#fcece9] text-[#b33c30] dark:bg-red-950/70 dark:text-red-200',
+    hi: 'बकाया पेमेंट सारांश',
+    en: 'Pending dues summary',
+  },
+] as const
+
+const legacyShowroomPrompts = [
   {
     icon: 'sales',
     color: 'bg-[#eaf2ff] text-[#225cc4] dark:bg-blue-950/80 dark:text-blue-200',
@@ -409,7 +491,12 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [authOpen, setAuthOpen] = useState(false)
+  const [uploadOpen, setUploadOpen] = useState(false)
+  const [upgradeOpen, setUpgradeOpen] = useState(false)
   const [authUser, setAuthUser] = useState<AuthUser | null>(null)
+  const [usageStatus, setUsageStatus] = useState<UsageQuotaStatus | null>(null)
+  const [showroomDemoOptIn, setShowroomDemoOptIn] = useState<boolean>(getInitialShowroomOptIn)
+  const [datasetTarget, setDatasetTarget] = useState<DatasetTarget>('workspace')
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [dislikeDraft, setDislikeDraft] = useState<DislikeDraftState | null>(null)
   const [feedbackNotice, setFeedbackNotice] = useState<FeedbackNoticeState | null>(null)
@@ -437,6 +524,13 @@ export default function App() {
 
   useEffect(() => {
     let active = true
+    void (async () => {
+      const nextUsage = await fetchUsageStatus()
+      if (active && nextUsage) {
+        setUsageStatus(nextUsage)
+      }
+    })()
+
     const unsubscribe = subscribeAuthState((nextUser) => {
       if (!active) return
       setAuthUser(nextUser)
@@ -454,6 +548,13 @@ export default function App() {
           ? savedActiveId
           : null,
       )
+
+      void (async () => {
+        const nextUsage = await fetchUsageStatus()
+        if (active && nextUsage) {
+          setUsageStatus(nextUsage)
+        }
+      })()
 
       if (isCloudSyncUser(nextUser)) {
         const uid = nextUser.uid
@@ -637,7 +738,18 @@ export default function App() {
     const userSnapshot = authUser
     const targetChatId = activeChatId ?? createThreadId()
     const now = Date.now()
-    const intentMode = classifyPromptIntent(value)
+    const effectiveTarget: DatasetTarget =
+      showroomDemoOptIn && datasetTarget === 'showroom' ? 'showroom' : 'workspace'
+    const workspaceReadyForQuery =
+      effectiveTarget === 'workspace' && Boolean(usageStatus?.workspace_ready)
+    const workspaceTokens = (usageStatus?.tables ?? []).flatMap((tbl) => [
+      tbl.table_name,
+      ...tbl.columns,
+    ])
+    const intentMode = classifyPromptIntent(value, {
+      hasActiveWorkspace: workspaceReadyForQuery,
+      workspaceTokens,
+    })
 
     const userMsg: PersistedChatMessage = {
       id: `msg_${now}_${++msgSeq.current}`,
@@ -785,6 +897,40 @@ export default function App() {
       return
     }
 
+    if (effectiveTarget === 'workspace' && usageStatus && !usageStatus.workspace_ready) {
+      setPendingQuery(null)
+      const errAt = Date.now()
+      const uploadErrMsg: PersistedChatMessage = {
+        id: `msg_${errAt}_${++msgSeq.current}`,
+        role: 'assistant',
+        mode: 'chat',
+        content: text.uploadFirstError,
+        createdAt: errAt,
+        error: text.uploadFirstError,
+      }
+      persistThreadUpdate(
+        targetChatId,
+        (existing) =>
+          existing
+            ? {
+                ...existing,
+                updatedAt: errAt,
+                language,
+                messages: [...existing.messages, userMsg, uploadErrMsg],
+              }
+            : {
+                id: targetChatId,
+                title: createThreadTitle(value),
+                updatedAt: errAt,
+                language,
+                messages: [userMsg, uploadErrMsg],
+              },
+        scopeSnapshot,
+        userSnapshot,
+      )
+      return
+    }
+
     setPendingQuery({ chatId: targetChatId, question: value })
 
     persistThreadUpdate(
@@ -812,6 +958,7 @@ export default function App() {
       const nextOutcome = await executeQuery(value, {
         language,
         signal: controller.signal,
+        dataset: effectiveTarget,
       })
       if (controller.signal.aborted) return
 
@@ -845,15 +992,23 @@ export default function App() {
         scopeSnapshot,
         userSnapshot,
       )
+      void fetchUsageStatus().then((nextUsage) => {
+        if (nextUsage) setUsageStatus(nextUsage)
+      })
     } catch (error) {
       if (controller.signal.aborted) return
+      if (error instanceof QueryApiError && error.isQuotaError) {
+        void fetchUsageStatus().then((nextUsage) => {
+          if (nextUsage) setUsageStatus(nextUsage)
+        })
+      }
       const errAt = Date.now()
       const errorText =
         error instanceof QueryApiError
           ? error.message
           : error instanceof Error && error.message
             ? error.message
-            : 'Failed to execute showroom query.'
+            : 'Failed to execute analytics query.'
 
       const errorMsg: PersistedChatMessage = {
         id: `msg_${errAt}_${++msgSeq.current}`,
@@ -1206,6 +1361,90 @@ export default function App() {
   }
 
   const userInitial = (authUser?.displayName || 'A').charAt(0).toUpperCase()
+  const workspaceTables = usageStatus?.tables ?? []
+  const hasWorkspaceTables = workspaceTables.length > 0
+  const promptsRemaining = usageStatus?.prompts_remaining ?? 15
+  const promptsLimit = usageStatus?.prompts_limit ?? 15
+  const currentPlan = usageStatus?.plan ?? 'free'
+
+  function handleWorkspaceUploaded(res: UploadWorkspaceResponse) {
+    setUsageStatus(res.usage)
+    setDatasetTarget('workspace')
+  }
+
+  function handleQuickWorkspacePrompt(promptText: string) {
+    setDatasetTarget('workspace')
+    void runAnalysis(promptText)
+  }
+
+  function toggleLegacyShowroomOptIn(enabled: boolean) {
+    setShowroomDemoOptIn(enabled)
+    try {
+      window.localStorage.setItem(SHOWROOM_DEMO_STORAGE_KEY, String(enabled))
+    } catch {
+      // Ignore storage restrictions.
+    }
+    setDatasetTarget(enabled && !hasWorkspaceTables ? 'showroom' : 'workspace')
+  }
+
+  const starterChips =
+    showroomDemoOptIn && datasetTarget === 'showroom'
+      ? legacyShowroomPrompts
+      : hasWorkspaceTables
+        ? [
+            {
+              icon: 'sales' as const,
+              color: 'bg-[#eaf2ff] text-[#225cc4] dark:bg-blue-950/80 dark:text-blue-200',
+              hi: `${workspaceTables[0].table_name} के टॉप 10 रिकॉर्ड`,
+              en: `Top 10 rows from ${workspaceTables[0].table_name}`,
+            },
+            {
+              icon: 'trend' as const,
+              color: 'bg-[#e7f5ec] text-[#20723d] dark:bg-emerald-950/70 dark:text-emerald-200',
+              hi: `${workspaceTables[0].table_name} का सारांश और कुल योग`,
+              en: `Summarize key totals in ${workspaceTables[0].table_name}`,
+            },
+            ...genericBusinessPrompts.slice(2),
+          ]
+        : genericBusinessPrompts
+
+  const datasetPill =
+    hasWorkspaceTables || showroomDemoOptIn ? (
+      <div className="mb-2 flex flex-wrap items-center justify-center gap-1.5 text-xs">
+        <div
+          role="group"
+          aria-label="Active dataset"
+          className="inline-flex items-center gap-1 rounded-full border border-slate-200/85 bg-white/85 p-0.5 dark:border-white/[0.08] dark:bg-[#131822]"
+        >
+          <button
+            type="button"
+            aria-pressed={datasetTarget !== 'showroom'}
+            onClick={() => setDatasetTarget('workspace')}
+            className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+              datasetTarget !== 'showroom'
+                ? 'bg-[#2864ce] text-white dark:bg-cyan-500/20 dark:text-cyan-200'
+                : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            {text.datasetWorkspace} ({workspaceTables.length})
+          </button>
+          {showroomDemoOptIn && (
+            <button
+              type="button"
+              aria-pressed={datasetTarget === 'showroom'}
+              onClick={() => setDatasetTarget('showroom')}
+              className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                datasetTarget === 'showroom'
+                  ? 'bg-[#2864ce] text-white dark:bg-cyan-500/20 dark:text-cyan-200'
+                  : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              {text.datasetShowroom}
+            </button>
+          )}
+        </div>
+      </div>
+    ) : null
 
   const composer = (
     <div
@@ -1288,7 +1527,7 @@ export default function App() {
           />
         </button>
 
-        <div className="flex items-center gap-2 sm:gap-2.5">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           {hasConversation && (
             <button
               type="button"
@@ -1299,6 +1538,49 @@ export default function App() {
               <span className="hidden sm:inline">{text.newChat}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => setUploadOpen(true)}
+            aria-label={text.uploadData}
+            aria-haspopup="dialog"
+            className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-slate-200/90 bg-white/75 px-2.5 text-xs font-semibold text-[#182236] transition-[transform,color,background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-blue-400/60 hover:bg-slate-100 active:scale-95 sm:px-3 dark:border-white/[0.08] dark:bg-[#131822] dark:text-slate-200 dark:hover:border-cyan-400/45 dark:hover:bg-white/[0.08]"
+          >
+            <Icon name="upload" className="size-3.5 text-[#2864ce] dark:text-cyan-300" />
+            <span className="hidden md:inline">{text.uploadShort}</span>
+            {hasWorkspaceTables && (
+              <span className="rounded-full bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-[#245bb7] dark:text-cyan-300">
+                {workspaceTables.length}
+              </span>
+            )}
+          </button>
+
+          <span
+            aria-label={text.quotaStatusLabel(promptsRemaining, promptsLimit)}
+            title={text.quotaStatusLabel(promptsRemaining, promptsLimit)}
+            className={`inline-flex h-9 items-center rounded-full border px-2.5 text-xs font-semibold tabular-nums sm:px-3 ${
+              promptsRemaining === 0
+                ? 'border-rose-400/50 bg-rose-500/12 text-rose-700 dark:border-rose-400/45 dark:text-rose-200'
+                : promptsRemaining <= 3 && currentPlan === 'free'
+                  ? 'border-amber-400/50 bg-amber-500/12 text-amber-800 dark:border-amber-400/40 dark:text-amber-200'
+                  : 'border-slate-200/90 bg-white/75 text-[#536178] dark:border-white/[0.08] dark:bg-[#131822] dark:text-slate-300'
+            }`}
+          >
+            {currentPlan === 'pro'
+              ? text.quotaPro(promptsRemaining)
+              : text.quotaLeft(promptsRemaining, promptsLimit)}
+          </span>
+
+          <button
+            type="button"
+            onClick={() => setUpgradeOpen(true)}
+            aria-label={text.upgrade}
+            aria-haspopup="dialog"
+            className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-gradient-to-tr from-[#2864ce] to-cyan-500 px-3 text-xs font-bold text-white shadow-xs transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:opacity-95 active:scale-95"
+          >
+            <Icon name="sparkle" className="size-3.5" />
+            <span>{text.upgrade}</span>
+          </button>
 
           <button
             type="button"
@@ -1378,15 +1660,51 @@ export default function App() {
               {text.subtitle}
             </p>
 
-            <div className="qura-enter qura-enter-delay-3 mt-8 w-full max-w-[720px]">
+            <div className="qura-enter qura-enter-delay-3 mt-7 w-full max-w-[720px]">
+              {!hasWorkspaceTables && !showroomDemoOptIn && (
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-cyan-500/30 bg-white/90 px-4 py-3 shadow-xs dark:border-cyan-400/25 dark:bg-[#131822]/90">
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-[#182236] dark:text-slate-100">
+                      {text.uploadFirstTitle}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      {text.uploadFirstDesc}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setUploadOpen(true)}
+                    className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-[#2864ce] to-cyan-500 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs transition-[transform,opacity] duration-150 hover:opacity-95 active:scale-[0.97]"
+                  >
+                    <Icon name="upload" className="size-3.5" />
+                    <span>{text.uploadData}</span>
+                  </button>
+                </div>
+              )}
+
+              {datasetPill}
               {composer}
 
               <div className="mt-4 flex flex-wrap justify-center gap-2">
-                {showroomPrompts.map((item) => (
+                <button
+                  type="button"
+                  onClick={() => setUploadOpen(true)}
+                  className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-full border border-cyan-500/35 bg-cyan-500/10 px-3.5 py-1.5 text-xs font-semibold text-[#225cc4] transition-[transform,border-color,background-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-cyan-400/70 hover:bg-cyan-500/15 active:scale-[0.97] sm:text-sm dark:border-cyan-400/30 dark:bg-cyan-400/10 dark:text-cyan-200 dark:hover:border-cyan-400/60"
+                >
+                  <Icon name="upload" className="size-3.5" />
+                  <span>{text.uploadData}</span>
+                </button>
+                {starterChips.map((item) => (
                   <button
                     key={item.en}
                     type="button"
-                    onClick={() => void runAnalysis(item[language])}
+                    onClick={() => {
+                      if (!hasWorkspaceTables && !(showroomDemoOptIn && datasetTarget === 'showroom')) {
+                        setUploadOpen(true)
+                        return
+                      }
+                      void runAnalysis(item[language])
+                    }}
                     className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-full border border-slate-200/80 bg-white/80 px-3.5 py-1.5 text-xs font-medium text-[#182236] transition-[transform,border-color,background-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-blue-400/70 hover:bg-white active:scale-[0.97] sm:text-sm dark:border-white/[0.08] dark:bg-[#131822]/85 dark:text-slate-200 dark:hover:border-cyan-400/45 dark:hover:bg-[#182030]"
                   >
                     <span className={`grid size-5 place-items-center rounded-full ${item.color}`}>
@@ -1396,6 +1714,18 @@ export default function App() {
                   </button>
                 ))}
               </div>
+
+              {!hasWorkspaceTables && !showroomDemoOptIn && (
+                <div className="mt-3 text-center">
+                  <button
+                    type="button"
+                    onClick={() => toggleLegacyShowroomOptIn(true)}
+                    className="cursor-pointer text-xs font-medium text-slate-500 underline decoration-slate-300 underline-offset-4 transition-colors hover:text-[#245bb7] dark:text-slate-400 dark:decoration-slate-600 dark:hover:text-cyan-300"
+                  >
+                    {text.enableLegacyDemo}
+                  </button>
+                </div>
+              )}
 
               <div aria-live="polite">
                 {listening && (
@@ -1465,9 +1795,40 @@ export default function App() {
                       {msg.error ? (
                         <div
                           role="alert"
-                          className="select-text rounded-2xl border border-[#f5c2bc] bg-[#fcece9] px-4 py-3 text-sm font-medium text-[#b33c30] dark:border-red-500/35 dark:bg-red-950/50 dark:text-red-200"
+                          className="select-text flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#f5c2bc] bg-[#fcece9] px-4 py-3 text-sm font-medium text-[#b33c30] dark:border-red-500/35 dark:bg-red-950/50 dark:text-red-200"
                         >
-                          {msg.error}
+                          <span>{msg.error}</span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {/upload.*csv|excel|dataset/i.test(msg.error) && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setUploadOpen(true)}
+                                  className="cursor-pointer rounded-xl bg-[#2864ce] px-3 py-1 text-xs font-bold text-white hover:opacity-95 dark:bg-cyan-500 dark:text-slate-950"
+                                >
+                                  {text.uploadData}
+                                </button>
+                                {!showroomDemoOptIn && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleLegacyShowroomOptIn(true)}
+                                    className="cursor-pointer rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-white/15 dark:bg-[#131822] dark:text-slate-200"
+                                  >
+                                    {text.enableLegacyDemo}
+                                  </button>
+                                )}
+                              </>
+                            )}
+                            {/quota|limit|upgrade/i.test(msg.error) && (
+                              <button
+                                type="button"
+                                onClick={() => setUpgradeOpen(true)}
+                                className="cursor-pointer rounded-xl bg-[#2864ce] px-3 py-1 text-xs font-bold text-white hover:opacity-95 dark:bg-cyan-500 dark:text-slate-950"
+                              >
+                                {text.upgrade}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       ) : msg.mode === 'sql' && msg.outcome ? (
                         <ChartRenderer
@@ -1643,6 +2004,7 @@ export default function App() {
             </div>
 
             <div className="sticky bottom-0 z-10 bg-gradient-to-t from-[#f8fafc] via-[#f8fafc]/95 to-transparent pt-3 pb-3 dark:from-[#0b0f17] dark:via-[#0b0f17]/95">
+              {datasetPill}
               {composer}
               <div aria-live="polite">
                 {listening && (
@@ -1718,6 +2080,50 @@ export default function App() {
                 </PreferenceButton>
               ))}
             </PreferenceGroup>
+            <div className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-slate-100/75 px-3.5 py-2.5 dark:border-white/[0.08] dark:bg-[#0b0f17]">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold">{text.legacyDemoLabel}</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {text.legacyDemoHint}
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={showroomDemoOptIn}
+                aria-label={text.legacyDemoLabel}
+                onClick={() => toggleLegacyShowroomOptIn(!showroomDemoOptIn)}
+                className={`relative inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-colors duration-200 ${
+                  showroomDemoOptIn ? 'bg-[#2864ce] dark:bg-cyan-500' : 'bg-slate-300 dark:bg-slate-600'
+                }`}
+              >
+                <span
+                  className={`size-5 rounded-full bg-white shadow-xs transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                    showroomDemoOptIn ? 'translate-x-4' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-slate-100/75 px-3.5 py-2.5 dark:border-white/[0.08] dark:bg-[#0b0f17]">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold">{text.planBillingTitle}</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {text.planBillingDesc(usageStatus?.plan_label ?? 'Free Starter')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsOpen(false)
+                  setUpgradeOpen(true)
+                }}
+                aria-haspopup="dialog"
+                className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white px-3 text-xs font-semibold text-[#245bb7] transition-[transform,color,background-color,border-color] duration-150 hover:border-blue-400/60 hover:bg-slate-50 active:scale-95 dark:border-white/[0.08] dark:bg-[#131822] dark:text-cyan-200 dark:hover:border-cyan-400/45 dark:hover:bg-white/[0.08]"
+              >
+                <Icon name="sparkle" className="size-3.5" />
+                <span>{text.planBillingAction}</span>
+              </button>
+            </div>
           </div>
         </div>
       </dialog>
@@ -1740,6 +2146,24 @@ export default function App() {
         language={language}
         theme={theme}
         onClose={() => setAuthOpen(false)}
+      />
+
+      <WorkspaceUploadPanel
+        open={uploadOpen}
+        language={language}
+        usage={usageStatus}
+        onUploaded={handleWorkspaceUploaded}
+        onOpenUpgrade={() => setUpgradeOpen(true)}
+        onQuickPrompt={handleQuickWorkspacePrompt}
+        onClose={() => setUploadOpen(false)}
+      />
+
+      <UpgradeModal
+        open={upgradeOpen}
+        language={language}
+        usage={usageStatus}
+        user={authUser}
+        onClose={() => setUpgradeOpen(false)}
       />
     </div>
   )
