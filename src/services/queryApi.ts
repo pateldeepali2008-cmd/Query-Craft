@@ -4,6 +4,7 @@ import type {
   ChatExecutionOutcome,
   ChatMessageMode,
   DatasetTarget,
+  DeleteWorkspaceTableResponse,
   FeedbackRating,
   Language,
   QueryCraftResponse,
@@ -75,6 +76,14 @@ export function resolveUploadEndpoint(): string {
 export function resolveUsageEndpoint(): string {
   const baseUrl = getApiBaseUrl()
   return baseUrl ? `${baseUrl}/usage` : '/usage'
+}
+
+export function resolveDeleteTableEndpoint(tableName: string): string {
+  const baseUrl = getApiBaseUrl()
+  const encoded = encodeURIComponent(tableName)
+  return baseUrl
+    ? `${baseUrl}/api/workspace/tables/${encoded}`
+    : `/api/workspace/tables/${encoded}`
 }
 
 export function resolveChatEndpoint(): string | null {
@@ -411,6 +420,41 @@ export async function uploadWorkspaceFiles(
   }
 
   return (await res.json()) as UploadWorkspaceResponse
+}
+
+export async function deleteWorkspaceTable(
+  tableName: string,
+): Promise<DeleteWorkspaceTableResponse> {
+  const trimmed = tableName.trim()
+  if (!trimmed) {
+    throw new QueryApiError('Table name is required.')
+  }
+
+  const endpoint = resolveDeleteTableEndpoint(trimmed)
+  const headers = await buildAuthorizedHeaders()
+  const res = await fetch(endpoint, {
+    method: 'DELETE',
+    headers,
+  })
+
+  const contentType = res.headers.get('content-type') ?? ''
+  if (!res.ok) {
+    let detail = `Failed to remove table (HTTP ${res.status}).`
+    if (contentType.includes('application/json')) {
+      const errPayload = (await res.json()) as Record<string, unknown>
+      const errText = errPayload.detail ?? errPayload.message ?? errPayload.error
+      if (typeof errText === 'string' && errText.trim()) {
+        detail = errText.trim()
+      }
+    }
+    throw new QueryApiError(detail, false, { statusCode: res.status })
+  }
+
+  if (!contentType.includes('application/json')) {
+    throw new QueryApiError('Backend returned a non-JSON response while deleting table.')
+  }
+
+  return (await res.json()) as DeleteWorkspaceTableResponse
 }
 
 export async function executeQuery(

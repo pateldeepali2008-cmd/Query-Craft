@@ -47,6 +47,7 @@ import {
 import type {
   ChatThread,
   DatasetTarget,
+  DeleteWorkspaceTableResponse,
   Language,
   MessageFeedback,
   PersistedChatMessage,
@@ -1372,6 +1373,15 @@ export default function App() {
     setDatasetTarget('workspace')
   }
 
+  function handleWorkspaceDeleted(res: DeleteWorkspaceTableResponse) {
+    setUsageStatus(res.usage)
+    if (res.tables.length === 0 && showroomDemoOptIn && datasetTarget === 'showroom') {
+      setDatasetTarget('showroom')
+    } else {
+      setDatasetTarget('workspace')
+    }
+  }
+
   function handleQuickWorkspacePrompt(promptText: string) {
     setDatasetTarget('workspace')
     void runAnalysis(promptText)
@@ -2153,6 +2163,7 @@ export default function App() {
         language={language}
         usage={usageStatus}
         onUploaded={handleWorkspaceUploaded}
+        onDeleted={handleWorkspaceDeleted}
         onOpenUpgrade={() => setUpgradeOpen(true)}
         onQuickPrompt={handleQuickWorkspacePrompt}
         onClose={() => setUploadOpen(false)}

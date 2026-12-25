@@ -1,12 +1,22 @@
 import { useEffect, useId, useRef, useState, type DragEvent } from 'react'
-import { QueryApiError, uploadWorkspaceFiles } from '@/services/queryApi'
-import type { Language, UploadWorkspaceResponse, UsageQuotaStatus } from '@/types/query'
+import {
+  deleteWorkspaceTable,
+  QueryApiError,
+  uploadWorkspaceFiles,
+} from '@/services/queryApi'
+import type {
+  DeleteWorkspaceTableResponse,
+  Language,
+  UploadWorkspaceResponse,
+  UsageQuotaStatus,
+} from '@/types/query'
 
 interface WorkspaceUploadPanelProps {
   open: boolean
   language: Language
   usage: UsageQuotaStatus | null
   onUploaded: (response: UploadWorkspaceResponse) => void
+  onDeleted: (response: DeleteWorkspaceTableResponse) => void
   onOpenUpgrade: () => void
   onQuickPrompt: (prompt: string) => void
   onClose: () => void
@@ -36,6 +46,14 @@ const uploadCopy = {
     domains: ['फ़ार्मेसी', 'रिटेल / थोक', 'कॉलेज / फीस', 'वित्त / इन्वेंटरी', 'शोरूम'],
     rows: 'पंक्तियाँ',
     askTable: 'इस टेबल से पूछें',
+    deleteTable: 'हटाएँ',
+    deleteTableAria: (name: string) => `${name} टेबल हटाएँ`,
+    confirmDeletePrompt: (name: string) =>
+      `"${name}" टेबल हटाएँ? हटाने से आज का फ़ाइल अपलोड कोटा वापस नहीं मिलेगा।`,
+    confirmDeleteBtn: 'हटाना पक्का करें',
+    deletingBtn: 'हटाया जा रहा है...',
+    cancelBtn: 'रद्द करें',
+    deleteSuccess: (name: string) => `टेबल "${name}" वर्कस्पेस से हटाई गई।`,
     uploadSuccess: (count: number) => `${count} टेबल सफलतापूर्वक वर्कस्पेस में जोड़ी गईं।`,
   },
   en: {
@@ -61,6 +79,14 @@ const uploadCopy = {
     domains: ['Pharmacy', 'Wholesale & Retail', 'College & Fees', 'Finance & Inventory', 'Showroom'],
     rows: 'rows',
     askTable: 'Ask about this table',
+    deleteTable: 'Remove',
+    deleteTableAria: (name: string) => `Remove table ${name}`,
+    confirmDeletePrompt: (name: string) =>
+      `Remove "${name}"? Removing a table won't refund today's upload quota.`,
+    confirmDeleteBtn: 'Confirm Remove',
+    deletingBtn: 'Removing...',
+    cancelBtn: 'Cancel',
+    deleteSuccess: (name: string) => `Removed table "${name}" from your workspace.`,
     uploadSuccess: (count: number) => `Uploaded and indexed ${count} workspace table(s).`,
   },
 } as const
@@ -77,6 +103,7 @@ export default function WorkspaceUploadPanel({
   language,
   usage,
   onUploaded,
+  onDeleted,
   onOpenUpgrade,
   onQuickPrompt,
   onClose,
@@ -90,6 +117,8 @@ export default function WorkspaceUploadPanel({
   const [mode, setMode] = useState<'replace' | 'append'>('replace')
   const [dragActive, setDragActive] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [confirmDeleteTable, setConfirmDeleteTable] = useState<string | null>(null)
+  const [deletingTable, setDeletingTable] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState('')
   const [quotaBlocked, setQuotaBlocked] = useState(false)
   const [successMsg, setSuccessMsg] = useState('')
@@ -102,6 +131,7 @@ export default function WorkspaceUploadPanel({
     if (open) {
       setErrorMsg('')
       setQuotaBlocked(false)
+      setConfirmDeleteTable(null)
       if (!dialog.open) {
         dialog.showModal()
       }
@@ -163,6 +193,28 @@ export default function WorkspaceUploadPanel({
       }
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function handleConfirmDelete(tableName: string) {
+    if (deletingTable) return
+    setDeletingTable(tableName)
+    setErrorMsg('')
+    setQuotaBlocked(false)
+    setSuccessMsg('')
+    try {
+      const result = await deleteWorkspaceTable(tableName)
+      setConfirmDeleteTable(null)
+      setSuccessMsg(t.deleteSuccess(result.deleted_table))
+      onDeleted(result)
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Failed to remove workspace table.',
+      )
+    } finally {
+      setDeletingTable(null)
     }
   }
 
@@ -429,21 +481,83 @@ export default function WorkspaceUploadPanel({
                         {tbl.row_count} {t.rows}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose()
-                        onQuickPrompt(
-                          language === 'hi'
-                            ? `${tbl.table_name} के शीर्ष 5 रिकॉर्ड और मुख्य सारांश दिखाएँ`
-                            : `Summarize top 5 records and key totals from ${tbl.table_name}`,
-                        )
-                      }}
-                      className="cursor-pointer rounded-lg border border-slate-200/90 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#182236] hover:border-blue-400/70 hover:text-[#245bb7] dark:border-white/[0.09] dark:bg-[#131822] dark:text-slate-200 dark:hover:border-cyan-400/45 dark:hover:text-cyan-200"
-                    >
-                      {t.askTable}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={deletingTable === tbl.table_name}
+                        onClick={() => {
+                          onClose()
+                          onQuickPrompt(
+                            language === 'hi'
+                              ? `${tbl.table_name} के शीर्ष 5 रिकॉर्ड और मुख्य सारांश दिखाएँ`
+                              : `Summarize top 5 records and key totals from ${tbl.table_name}`,
+                          )
+                        }}
+                        className="cursor-pointer rounded-lg border border-slate-200/90 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#182236] hover:border-blue-400/70 hover:text-[#245bb7] disabled:opacity-50 dark:border-white/[0.09] dark:bg-[#131822] dark:text-slate-200 dark:hover:border-cyan-400/45 dark:hover:text-cyan-200"
+                      >
+                        {t.askTable}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingTable === tbl.table_name}
+                        aria-label={t.deleteTableAria(tbl.table_name)}
+                        aria-expanded={confirmDeleteTable === tbl.table_name}
+                        onClick={() => {
+                          setErrorMsg('')
+                          setSuccessMsg('')
+                          setConfirmDeleteTable((current) =>
+                            current === tbl.table_name ? null : tbl.table_name,
+                          )
+                        }}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-rose-200/90 bg-rose-50/70 px-2 py-1 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-950/40 dark:text-rose-200 dark:hover:bg-rose-900/50"
+                      >
+                        <svg
+                          aria-hidden="true"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className="size-3"
+                        >
+                          <path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0-1 14a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1L6 6" />
+                        </svg>
+                        <span>{t.deleteTable}</span>
+                      </button>
+                    </div>
                   </div>
+                  {confirmDeleteTable === tbl.table_name && (
+                    <div
+                      role="region"
+                      aria-label={t.confirmDeletePrompt(tbl.table_name)}
+                      className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300/80 bg-rose-50/90 px-3 py-2 text-[11px] text-rose-900 dark:border-rose-500/35 dark:bg-rose-950/50 dark:text-rose-100"
+                    >
+                      <span className="leading-4 font-medium">
+                        {t.confirmDeletePrompt(tbl.table_name)}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={deletingTable === tbl.table_name}
+                          onClick={() => setConfirmDeleteTable(null)}
+                          className="cursor-pointer rounded-lg border border-slate-300/80 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-white/15 dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-white/[0.08]"
+                        >
+                          {t.cancelBtn}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingTable === tbl.table_name}
+                          onClick={() => void handleConfirmDelete(tbl.table_name)}
+                          className="cursor-pointer rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-500 disabled:cursor-wait disabled:opacity-60"
+                        >
+                          {deletingTable === tbl.table_name
+                            ? t.deletingBtn
+                            : t.confirmDeleteBtn}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="mt-2 flex flex-wrap gap-1">
                     {tbl.columns.slice(0, 8).map((col) => (
                       <span

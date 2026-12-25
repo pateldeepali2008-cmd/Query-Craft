@@ -47,6 +47,13 @@ export interface UploadWorkspaceResponse {
   usage: UsageQuotaStatus
 }
 
+export interface DeleteWorkspaceTableResponse {
+  ok: boolean
+  deleted_table: string
+  tables: WorkspaceTableSummary[]
+  usage: UsageQuotaStatus
+}
+
 export type QueryDataRow = Record<string, unknown>
 
 export interface QueryCraftResponse {

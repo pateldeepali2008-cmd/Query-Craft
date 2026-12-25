@@ -48,6 +48,8 @@ from usage_quota import (
 from workspace_db import (
     WorkspaceDBError,
     WorkspaceSQLGuardrailError,
+    WorkspaceTableNotFoundError,
+    delete_workspace_table,
     get_workspace_schema,
     has_workspace_tables,
     ingest_uploaded_files,
@@ -625,6 +627,29 @@ async def upload_workspace_files(
         "ok": True,
         "uid": identity.uid,
         "ingested": ingested,
+        "tables": usage.get("tables", []),
+        "usage": usage,
+    }
+
+
+@app.delete("/api/workspace/tables/{table_name}")
+async def remove_workspace_table(
+    table_name: str,
+    authorization: str | None = Header(default=None),
+    x_demo_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    identity = _resolve_identity_or_401(authorization, x_demo_session)
+    try:
+        await run_in_threadpool(delete_workspace_table, identity.uid, table_name)
+    except (WorkspaceTableNotFoundError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except WorkspaceDBError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    usage = await run_in_threadpool(get_usage_status, identity, include_tables=True)
+    return {
+        "ok": True,
+        "deleted_table": table_name,
         "tables": usage.get("tables", []),
         "usage": usage,
     }
