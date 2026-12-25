@@ -334,3 +334,20 @@ export async function signOutCurrentUser(): Promise<void> {
   }
   notifyListeners(null)
 }
+
+export async function getAuthIdToken(): Promise<string | null> {
+  if (!isFirebaseConfigured || isDemoFallbackEnabled()) {
+    return null
+  }
+  try {
+    const auth = await getFirebaseAuthInstance()
+    if (typeof auth.authStateReady === 'function') {
+      await auth.authStateReady()
+    }
+    const current = auth.currentUser
+    if (!current) return null
+    return await current.getIdToken()
+  } catch {
+    return null
+  }
+}

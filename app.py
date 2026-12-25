@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -23,14 +23,39 @@ from ai_analyst import (
     _invoke_bedrock_converse,
     _normalize_records,
     analyze_query,
+    analyze_workspace_query,
     build_sql_system_prompt,
     build_sql_user_prompt,
     build_summary_prompt,
+    build_workspace_sql_system_prompt,
+    build_workspace_sql_user_prompt,
     extract_sql_candidate,
     recommend_chart,
 )
 from db_connector import run_safe_query
 from sql_guardrail import SQLGuardrailError, check_sql
+from usage_quota import (
+    AuthVerificationError,
+    QuotaExceededError,
+    VerifiedIdentity,
+    ensure_file_quota,
+    ensure_prompt_quota,
+    get_usage_status,
+    record_file_usage,
+    record_prompt_usage,
+    resolve_request_identity,
+)
+from workspace_db import (
+    WorkspaceDBError,
+    WorkspaceSQLGuardrailError,
+    WorkspaceTableNotFoundError,
+    delete_workspace_table,
+    get_workspace_schema,
+    has_workspace_tables,
+    ingest_uploaded_files,
+    list_workspace_tables,
+    run_workspace_query,
+)
 
 _BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(dotenv_path=_BASE_DIR / ".env", override=False)
@@ -202,15 +227,26 @@ def _invoke_gemini_text(
 def _analyze_with_gemini(
     question: str,
     schema_context: str | None = None,
+    *,
+    workspace_uid: str | None = None,
 ) -> dict[str, Any]:
-    effective_schema = (
-        schema_context.strip()
-        if isinstance(schema_context, str) and schema_context.strip()
-        else DEFAULT_SCHEMA_CONTEXT
-    )
+    is_workspace = bool(workspace_uid and has_workspace_tables(workspace_uid))
+    if is_workspace and workspace_uid is not None:
+        effective_schema = schema_context.strip() if schema_context and schema_context.strip() else get_workspace_schema(workspace_uid)
+        sys_sql_prompt = build_workspace_sql_system_prompt(effective_schema)
+        usr_sql_prompt = build_workspace_sql_user_prompt(question)
+    else:
+        effective_schema = (
+            schema_context.strip()
+            if isinstance(schema_context, str) and schema_context.strip()
+            else DEFAULT_SCHEMA_CONTEXT
+        )
+        sys_sql_prompt = build_sql_system_prompt(effective_schema)
+        usr_sql_prompt = build_sql_user_prompt(question)
+
     raw_sql = _invoke_gemini_text(
-        system_prompt=build_sql_system_prompt(effective_schema),
-        user_prompt=build_sql_user_prompt(question),
+        system_prompt=sys_sql_prompt,
+        user_prompt=usr_sql_prompt,
         temperature=0.0,
         max_tokens=512,
     )
@@ -223,8 +259,14 @@ def _analyze_with_gemini(
 
     safe_sql = validation.sanitized_sql
     try:
-        df = run_safe_query(safe_sql)
-    except ValueError:
+        df = (
+            run_workspace_query(workspace_uid, safe_sql)
+            if is_workspace and workspace_uid is not None
+            else run_safe_query(safe_sql)
+        )
+    except WorkspaceSQLGuardrailError as exc:
+        raise AIAnalystError(str(exc)) from exc
+    except (WorkspaceDBError, FileNotFoundError, ValueError):
         raise
     except Exception as exc:
         raise AIAnalystError(f"Database query execution failed ({type(exc).__name__}).") from exc
@@ -232,9 +274,22 @@ def _analyze_with_gemini(
     records = _normalize_records(df)
     chart_type = recommend_chart(records, sql=safe_sql, question=question)
     if not records:
-        summary = "No matching records were found in the showroom database for this question."
+        summary = (
+            "No matching records were found in your uploaded dataset for this question."
+            if is_workspace
+            else "No matching records were found in the showroom database for this question."
+        )
     else:
-        sys_prompt, usr_prompt = build_summary_prompt(question, safe_sql, records)
+        sys_prompt, usr_prompt = build_summary_prompt(
+            question,
+            safe_sql,
+            records,
+            analyst_role=(
+                "business data analyst for the user's uploaded workspace dataset"
+                if is_workspace
+                else "car showroom business analyst"
+            ),
+        )
         summary = _invoke_gemini_text(
             system_prompt=sys_prompt,
             user_prompt=usr_prompt,
@@ -311,19 +366,49 @@ def _normalize_query_contract(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _execute_analytics_pipeline(question: str, schema_context: str | None) -> dict[str, Any]:
-    resolved_schema = schema_context or _load_optional_s3_schema()
+def _should_use_workspace(
+    uid: str,
+    dataset: Literal["auto", "workspace", "showroom"],
+) -> bool:
+    if dataset == "showroom":
+        return False
+
+    if not has_workspace_tables(uid):
+        raise HTTPException(
+            status_code=400,
+            detail="Upload CSV/Excel first — no dataset exists in your workspace yet.",
+        )
+
+    return True
+
+
+def _execute_analytics_pipeline(
+    question: str,
+    schema_context: str | None,
+    *,
+    workspace_uid: str | None = None,
+) -> dict[str, Any]:
+    is_workspace = bool(workspace_uid and has_workspace_tables(workspace_uid))
+    resolved_schema = (
+        get_workspace_schema(workspace_uid)
+        if is_workspace and workspace_uid is not None
+        else (schema_context or _load_optional_s3_schema())
+    )
     bedrock_error: AIAnalystError | None = None
 
     if _has_bedrock_env_hint() or _get_gemini_settings() is None:
         try:
-            result = analyze_query(question, schema_context=resolved_schema)
+            result = (
+                analyze_workspace_query(question, workspace_uid)
+                if is_workspace and workspace_uid is not None
+                else analyze_query(question, schema_context=resolved_schema)
+            )
             return _normalize_query_contract(result)
         except AIAnalystError as exc:
             if _is_guardrail_rejection(str(exc)):
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             bedrock_error = exc
-        except (SQLGuardrailError, ValueError) as exc:
+        except (SQLGuardrailError, WorkspaceSQLGuardrailError, ValueError) as exc:
             if "guardrail" in str(exc).lower() or "blocked" in str(exc).lower():
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             raise HTTPException(
@@ -333,13 +418,17 @@ def _execute_analytics_pipeline(question: str, schema_context: str | None) -> di
 
     if _get_gemini_settings() is not None:
         try:
-            result = _analyze_with_gemini(question, schema_context=resolved_schema)
+            result = _analyze_with_gemini(
+                question,
+                schema_context=resolved_schema,
+                workspace_uid=workspace_uid if is_workspace else None,
+            )
             return _normalize_query_contract(result)
         except AIAnalystError as exc:
             if _is_guardrail_rejection(str(exc)):
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             logger.warning("Gemini analytics fallback failed (%s)", type(exc).__name__)
-        except (SQLGuardrailError, ValueError) as exc:
+        except (SQLGuardrailError, WorkspaceSQLGuardrailError, ValueError) as exc:
             if "guardrail" in str(exc).lower() or "blocked" in str(exc).lower():
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             raise HTTPException(
@@ -359,17 +448,17 @@ def _fallback_chat_reply(message: str, language_hint: str | None = None) -> str:
     trimmed = message.strip()
     if _DEVANAGARI_RE.search(trimmed) or language_hint == "hi":
         return (
-            "नमस्ते! मैं QURA AI हूँ — आपका रीड-ओनली शोरूम डेटा एनालिस्ट। "
-            "आप कारों की कीमत, मासिक बिक्री ट्रेंड, भुगतान स्टेटस या ग्राहकों से जुड़े सवाल पूछ सकते हैं।"
+            "नमस्ते! मैं QURA AI हूँ — आपका AI डेटा एनालिस्ट। "
+            "अपनी CSV या Excel फ़ाइल अपलोड करें (दुकान, फ़ार्मेसी, कॉलेज, रिटेल या वित्त डेटा) और बिक्री, स्टॉक, फीस या ट्रेंड से जुड़े सवाल पूछें।"
         )
     if _HINGLISH_RE.search(trimmed) or language_hint == "hinglish":
         return (
-            "Hello! Main QURA AI hoon — aapka read-only car showroom data analyst. "
-            "Aap cars, monthly sales trend, payment share, ya Indore customers ke baare mein pooch sakte ho."
+            "Hello! Main QURA AI hoon — aapka read-only business data analyst. "
+            "Apni CSV ya Excel file upload karein (retail, pharmacy, wholesale, ya college data) aur sales, stock, fees, ya trends ke baare mein poochhein."
         )
     return (
-        "Hello! I'm QURA AI, your read-only car showroom analytics assistant. "
-        "Ask me about showroom cars, monthly sales trends, payment breakdowns, employees, or customers."
+        "Hello! I'm QURA AI, your read-only business data analyst. "
+        "Upload a CSV or Excel file (retail, wholesale, pharmacy, college, or operations data) and ask about sales, inventory, fees, or trends."
     )
 
 
@@ -382,9 +471,10 @@ def _run_chat_pipeline(
         return _fallback_chat_reply("", language_hint)
 
     chat_system = (
-        f"You are {ENGINE_NAME}, a helpful, concise, read-only car showroom analytics assistant. "
+        f"You are {ENGINE_NAME}, a helpful, concise, read-only business analytics assistant "
+        "for CSV/Excel spreadsheets across retail, wholesale, pharmacy, education, and operations. "
         "Reply briefly (1-3 sentences) matching the user's language (English, Hindi, or Hinglish). "
-        "Never invent showroom metrics or execute database writes."
+        "Never invent metrics or execute database writes."
     )
     user_prompt = cleaned if not language_hint else f"[Preferred language: {language_hint}]\n{cleaned}"
 
@@ -413,9 +503,20 @@ def _run_chat_pipeline(
     return _fallback_chat_reply(cleaned, language_hint)
 
 
+def _resolve_identity_or_401(
+    authorization: str | None,
+    x_demo_session: str | None,
+) -> VerifiedIdentity:
+    try:
+        return resolve_request_identity(authorization, x_demo_session)
+    except AuthVerificationError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+
 class QueryRequest(BaseModel):
     question: str = ""
     schema_context: str | None = None
+    dataset: Literal["auto", "workspace", "showroom"] = "workspace"
 
 
 class QueryResponse(BaseModel):
@@ -430,6 +531,7 @@ class ChatRequest(BaseModel):
     message: str = ""
     question: str = ""
     language: str | None = None
+    dataset: Literal["auto", "workspace", "showroom"] = "auto"
 
 
 class ChatResponse(BaseModel):
@@ -477,26 +579,186 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok", "service": "qura-backend"}
 
 
+@app.get("/usage")
+async def usage_endpoint(
+    authorization: str | None = Header(default=None),
+    x_demo_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    identity = _resolve_identity_or_401(authorization, x_demo_session)
+    return await run_in_threadpool(get_usage_status, identity, include_tables=True)
+
+
+@app.post("/upload")
+async def upload_workspace_files(
+    files: list[UploadFile] = File(...),
+    mode: Literal["replace", "append"] = Form("replace"),
+    authorization: str | None = Header(default=None),
+    x_demo_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    identity = _resolve_identity_or_401(authorization, x_demo_session)
+    if not files:
+        raise HTTPException(
+            status_code=400,
+            detail="Please attach at least one CSV or Excel file.",
+        )
+
+    try:
+        await run_in_threadpool(ensure_file_quota, identity, len(files))
+    except QuotaExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    file_payloads: list[tuple[str, bytes]] = []
+    for upload in files:
+        raw_bytes = await upload.read()
+        file_payloads.append((upload.filename or "dataset.csv", raw_bytes))
+
+    try:
+        ingested = await run_in_threadpool(
+            ingest_uploaded_files,
+            identity.uid,
+            file_payloads,
+            mode=mode,
+        )
+    except WorkspaceDBError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    usage = await run_in_threadpool(record_file_usage, identity, len(file_payloads))
+    return {
+        "ok": True,
+        "uid": identity.uid,
+        "ingested": ingested,
+        "tables": usage.get("tables", []),
+        "usage": usage,
+    }
+
+
+@app.delete("/api/workspace/tables/{table_name}")
+async def remove_workspace_table(
+    table_name: str,
+    authorization: str | None = Header(default=None),
+    x_demo_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    identity = _resolve_identity_or_401(authorization, x_demo_session)
+    try:
+        await run_in_threadpool(delete_workspace_table, identity.uid, table_name)
+    except (WorkspaceTableNotFoundError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except WorkspaceDBError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    usage = await run_in_threadpool(get_usage_status, identity, include_tables=True)
+    return {
+        "ok": True,
+        "deleted_table": table_name,
+        "tables": usage.get("tables", []),
+        "usage": usage,
+    }
+
+
 @app.post("/api/query", response_model=QueryResponse)
-async def query_analytics(payload: QueryRequest) -> dict[str, Any]:
+async def query_analytics(
+    payload: QueryRequest,
+    authorization: str | None = Header(default=None),
+    x_demo_session: str | None = Header(default=None),
+) -> dict[str, Any]:
     question = payload.question.strip()
     if not question:
         raise HTTPException(
             status_code=400,
-            detail="Please provide a non-empty showroom analytics question.",
+            detail="Please provide a non-empty analytics question.",
         )
 
     _assert_safe_question_or_raise(question)
-    return await run_in_threadpool(
+    identity = _resolve_identity_or_401(authorization, x_demo_session)
+
+    use_workspace = await run_in_threadpool(
+        _should_use_workspace,
+        identity.uid,
+        payload.dataset,
+    )
+
+    try:
+        await run_in_threadpool(ensure_prompt_quota, identity)
+    except QuotaExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    result = await run_in_threadpool(
         _execute_analytics_pipeline,
         question,
         payload.schema_context,
+        workspace_uid=identity.uid if use_workspace else None,
     )
+    await run_in_threadpool(record_prompt_usage, identity, 1)
+    return result
 
 
-@app.post("/api/chat", response_model=ChatResponse)
-async def chat_endpoint(payload: ChatRequest) -> dict[str, str]:
+@app.post("/api/showroom/query", response_model=QueryResponse)
+async def query_legacy_showroom(
+    payload: QueryRequest,
+    authorization: str | None = Header(default=None),
+    x_demo_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(
+            status_code=400,
+            detail="Please provide a non-empty analytics question.",
+        )
+
+    _assert_safe_question_or_raise(question)
+    identity = _resolve_identity_or_401(authorization, x_demo_session)
+
+    try:
+        await run_in_threadpool(ensure_prompt_quota, identity)
+    except QuotaExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    result = await run_in_threadpool(
+        _execute_analytics_pipeline,
+        question,
+        payload.schema_context,
+        workspace_uid=None,
+    )
+    await run_in_threadpool(record_prompt_usage, identity, 1)
+    return result
+
+
+@app.post("/api/chat")
+async def chat_endpoint(
+    payload: ChatRequest,
+    authorization: str | None = Header(default=None),
+    x_demo_session: str | None = Header(default=None),
+) -> dict[str, Any]:
     text = (payload.message or payload.question).strip()
+    identity = _resolve_identity_or_401(authorization, x_demo_session)
+
+    force_workspace = payload.dataset == "workspace"
+    has_active_workspace = await run_in_threadpool(has_workspace_tables, identity.uid)
+
+    if (force_workspace or (payload.dataset != "showroom" and has_active_workspace)) and text:
+        if not has_active_workspace:
+            raise HTTPException(
+                status_code=400,
+                detail="Upload CSV/Excel first — no dataset exists in your workspace yet.",
+            )
+        _assert_safe_question_or_raise(text)
+        try:
+            await run_in_threadpool(ensure_prompt_quota, identity)
+        except QuotaExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+        result = await run_in_threadpool(
+            _execute_analytics_pipeline,
+            text,
+            None,
+            workspace_uid=identity.uid,
+        )
+        await run_in_threadpool(record_prompt_usage, identity, 1)
+        return {
+            "reply": result["summary"],
+            **result,
+        }
+
     reply = await run_in_threadpool(_run_chat_pipeline, text, payload.language)
     return {"reply": reply}
 

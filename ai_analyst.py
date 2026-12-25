@@ -244,6 +244,39 @@ def build_sql_user_prompt(question: str) -> str:
     )
 
 
+def build_workspace_sql_system_prompt(schema_context: str) -> str:
+    return (
+        f"You are {ENGINE_NAME}, a read-only SQLite 3 analytics SQL generator "
+        "for a user's uploaded CSV/Excel business dataset.\n\n"
+        "Strict Rules:\n"
+        "1. Output ONLY one single read-only SQLite SELECT (or WITH ... SELECT) query.\n"
+        "2. Do NOT output explanations, prose, comments, or multiple statements.\n"
+        "3. NEVER generate INSERT, UPDATE, DELETE, DROP, ALTER, TRUNCATE, CREATE, "
+        "REPLACE, ATTACH, DETACH, PRAGMA, VACUUM, or sqlite_master queries.\n"
+        "4. Use valid SQLite 3 functions (e.g., strftime('%Y-%m', col), COALESCE, ROUND) "
+        "rather than MySQL-specific DATE_FORMAT or YEAR functions.\n"
+        "5. Use ONLY the exact table names, exact row counts, and exact column names "
+        "(and sample values) shown in the Schema Reference below, wrapping identifiers "
+        "in double quotes when needed.\n"
+        "6. Map user intent to the uploaded tables/columns generously: if the user asks "
+        "counts (e.g. 'how many individuals/teams/records'), breakdowns, or summaries, "
+        "write a real COUNT / GROUP BY / SELECT query over the matching table/columns.\n"
+        "7. Give computed columns clear snake_case aliases (e.g., total_revenue, row_count).\n"
+        "8. Unless the question specifies a limit or returns an aggregate, include LIMIT 50.\n"
+        "9. Only reply CANNOT_ANSWER: <short reason> if the user asks to modify/delete data.\n\n"
+        f"Workspace Schema Reference (Exact Table Names, Row Counts, Columns & Samples):\n"
+        f"{schema_context.strip()}"
+    )
+
+
+def build_workspace_sql_user_prompt(question: str) -> str:
+    return (
+        "Answer this question against the uploaded SQLite workspace tables above by "
+        "writing one safe read-only SQLite 3 SELECT query:\n"
+        f"Question: {question.strip()}"
+    )
+
+
 def extract_sql_candidate(raw_response: str) -> str:
     if not isinstance(raw_response, str) or not raw_response.strip():
         raise AIAnalystError("Model returned empty SQL output.")
@@ -282,6 +315,34 @@ def generate_sql(
     raw_sql = _invoke_bedrock_converse(
         system_prompt=build_sql_system_prompt(effective_schema),
         user_prompt=build_sql_user_prompt(question),
+        temperature=0.0,
+        max_tokens=512,
+        bedrock_client=bedrock_client,
+    )
+    candidate_sql = extract_sql_candidate(raw_sql)
+
+    validation = check_sql(candidate_sql)
+    if not validation.is_valid or not validation.sanitized_sql:
+        raise AIAnalystError(
+            f"Generated SQL blocked by read-only guardrail: {validation.reason}"
+        )
+    return validation.sanitized_sql
+
+
+def generate_workspace_sql(
+    question: str,
+    schema_context: str,
+    *,
+    bedrock_client: Any = None,
+) -> str:
+    if not isinstance(question, str) or not question.strip():
+        raise AIAnalystError("Question must be a non-empty string.")
+    if not isinstance(schema_context, str) or not schema_context.strip():
+        raise AIAnalystError("Workspace schema context is empty.")
+
+    raw_sql = _invoke_bedrock_converse(
+        system_prompt=build_workspace_sql_system_prompt(schema_context),
+        user_prompt=build_workspace_sql_user_prompt(question),
         temperature=0.0,
         max_tokens=512,
         bedrock_client=bedrock_client,
@@ -482,7 +543,11 @@ def recommend_chart(
 
 
 def build_summary_prompt(
-    question: str, sql: str, rows: list[dict[str, Any]]
+    question: str,
+    sql: str,
+    rows: list[dict[str, Any]],
+    *,
+    analyst_role: str = "car showroom business analyst",
 ) -> tuple[str, str]:
     preview_rows = rows[:_MAX_SUMMARY_PREVIEW_ROWS]
     preview_json = json.dumps(preview_rows, ensure_ascii=False, default=str)
@@ -491,12 +556,17 @@ def build_summary_prompt(
         preview_json = json.dumps(preview_rows, ensure_ascii=False, default=str)
 
     system_prompt = (
-        f"You are {ENGINE_NAME}, a car showroom business analyst.\n"
+        f"You are {ENGINE_NAME}, a {analyst_role}.\n"
         "Strict Grounding Rules:\n"
         "1. Summarize ONLY the exact facts and numbers present in the JSON query results.\n"
         "2. NEVER invent, estimate, extrapolate, or alter any figures or names.\n"
         "3. Write 2-4 concise, clear sentences highlighting key findings.\n"
-        "4. If fewer rows are previewed than total_rows, mention only what is shown."
+        "4. If fewer rows are previewed than total_rows, mention only what is shown.\n"
+        "5. Treat Hindi/Hinglish or English command words in the question (e.g., 'batana', "
+        "'batao', 'bataiye', 'dikhao', 'nikalo', 'list', 'show') strictly as action verbs, "
+        "NEVER as data values to look for or report as missing from the results.\n"
+        "6. For DISTINCT or listing queries, summarize directly from the returned rows "
+        "(count and clean sample values) without claiming unrelated prompt words do not match."
     )
 
     user_prompt = (
@@ -514,14 +584,21 @@ def summarize_results(
     rows: list[dict[str, Any]],
     *,
     bedrock_client: Any = None,
+    analyst_role: str = "car showroom business analyst",
+    empty_message: str | None = None,
 ) -> str:
     if not rows:
-        return (
+        return empty_message or (
             "No matching records were found in the showroom database for "
             "this question."
         )
 
-    system_prompt, user_prompt = build_summary_prompt(question, sql, rows)
+    system_prompt, user_prompt = build_summary_prompt(
+        question,
+        sql,
+        rows,
+        analyst_role=analyst_role,
+    )
     summary = _invoke_bedrock_converse(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
@@ -532,12 +609,80 @@ def summarize_results(
     return summary.strip()
 
 
+def analyze_workspace_query(
+    question: str,
+    workspace_uid: str,
+    *,
+    bedrock_client: Any = None,
+) -> dict[str, Any]:
+    from workspace_db import (
+        WorkspaceDBError,
+        WorkspaceSQLGuardrailError,
+        get_workspace_schema,
+        has_workspace_tables,
+        run_workspace_query,
+    )
+
+    if not has_workspace_tables(workspace_uid):
+        raise AIAnalystError(
+            "Upload CSV/Excel first — no dataset found in your workspace."
+        )
+
+    schema_context = get_workspace_schema(workspace_uid)
+    if not schema_context:
+        raise AIAnalystError(
+            "Upload CSV/Excel first — workspace schema is empty."
+        )
+
+    safe_sql = generate_workspace_sql(
+        question,
+        schema_context,
+        bedrock_client=bedrock_client,
+    )
+
+    try:
+        df = run_workspace_query(workspace_uid, safe_sql)
+    except WorkspaceSQLGuardrailError as exc:
+        raise AIAnalystError(str(exc)) from exc
+    except (WorkspaceDBError, FileNotFoundError, ValueError) as exc:
+        raise AIAnalystError(
+            f"Workspace query execution failed: {exc}"
+        ) from exc
+
+    records = _normalize_records(df)
+    chart_type = recommend_chart(records, sql=safe_sql, question=question)
+    summary = summarize_results(
+        question,
+        safe_sql,
+        records,
+        bedrock_client=bedrock_client,
+        analyst_role="business data analyst for the user's uploaded workspace dataset",
+        empty_message="No matching records were found in your uploaded dataset for this question.",
+    )
+
+    return {
+        "engine": ENGINE_NAME,
+        "summary": summary,
+        "recommended_chart": chart_type,
+        "data": records,
+        "sql": safe_sql,
+    }
+
+
 def analyze_query(
     question: str,
     schema_context: Optional[str] = None,
     *,
     bedrock_client: Any = None,
+    workspace_uid: Optional[str] = None,
 ) -> dict[str, Any]:
+    if workspace_uid:
+        return analyze_workspace_query(
+            question,
+            workspace_uid,
+            bedrock_client=bedrock_client,
+        )
+
     safe_sql = generate_sql(
         question,
         schema_context=schema_context,

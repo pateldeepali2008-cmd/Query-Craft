@@ -37,7 +37,7 @@ const authCopy = {
     signInTab: 'साइन इन',
     signUpTab: 'नया खाता',
     emailLabel: 'ईमेल पता',
-    emailPlaceholder: 'ईमेल पता (analyst@showroom.com)',
+    emailPlaceholder: 'ईमेल पता (analyst@company.com)',
     passwordLabel: 'पासवर्ड',
     passwordPlaceholder: 'पासवर्ड (कम से कम 6 अक्षर)',
     submitSignIn: 'ईमेल से साइन इन करें',
