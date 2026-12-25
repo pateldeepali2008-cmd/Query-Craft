@@ -561,7 +561,12 @@ def build_summary_prompt(
         "1. Summarize ONLY the exact facts and numbers present in the JSON query results.\n"
         "2. NEVER invent, estimate, extrapolate, or alter any figures or names.\n"
         "3. Write 2-4 concise, clear sentences highlighting key findings.\n"
-        "4. If fewer rows are previewed than total_rows, mention only what is shown."
+        "4. If fewer rows are previewed than total_rows, mention only what is shown.\n"
+        "5. Treat Hindi/Hinglish or English command words in the question (e.g., 'batana', "
+        "'batao', 'bataiye', 'dikhao', 'nikalo', 'list', 'show') strictly as action verbs, "
+        "NEVER as data values to look for or report as missing from the results.\n"
+        "6. For DISTINCT or listing queries, summarize directly from the returned rows "
+        "(count and clean sample values) without claiming unrelated prompt words do not match."
     )
 
     user_prompt = (
