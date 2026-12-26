@@ -54,6 +54,14 @@ export interface DeleteWorkspaceTableResponse {
   usage: UsageQuotaStatus
 }
 
+export interface BillingCheckoutOrder {
+  order_id: string
+  amount: number
+  currency: string
+  key_id: string
+  plan_tier: string
+}
+
 export type QueryDataRow = Record<string, unknown>
 
 export interface QueryCraftResponse {

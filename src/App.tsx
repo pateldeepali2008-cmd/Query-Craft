@@ -2174,6 +2174,20 @@ export default function App() {
         language={language}
         usage={usageStatus}
         user={authUser}
+        onReopenAfterCheckout={() => setUpgradeOpen(true)}
+        onPaymentSuccess={async () => {
+          const immediate = await fetchUsageStatus()
+          if (immediate) setUsageStatus(immediate)
+          window.setTimeout(() => {
+            void fetchUsageStatus().then((delayed) => {
+              if (delayed) setUsageStatus(delayed)
+            })
+          }, 2500)
+        }}
+        onRequireAuth={() => {
+          setUpgradeOpen(false)
+          setAuthOpen(true)
+        }}
         onClose={() => setUpgradeOpen(false)}
       />
     </div>

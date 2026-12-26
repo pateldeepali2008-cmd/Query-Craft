@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 from typing import Any, Literal
+import urllib.error
+import urllib.request
 
 from workspace_db import WORKSPACES_DIR, list_workspace_tables, validate_workspace_uid
 
@@ -14,8 +21,12 @@ PlanTier = Literal["free", "pro"]
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 _USAGE_DB_PATH = WORKSPACES_DIR / "_usage.db"
+USAGE_DB_PATH = _USAGE_DB_PATH
 _DEMO_SESSION_RE = re.compile(r"^demo-[A-Za-z0-9_-]{1,32}$")
 _PLACEHOLDER_MARKERS: tuple[str, ...] = ("your_", "changeme", "replace_me", "example")
+_DEFAULT_PRO_AMOUNT_PAISE = 199900
+_DEFAULT_PRO_DURATION_DAYS = 30
+_PRO_PLAN_ALIASES: frozenset[str] = frozenset({"pro", "business_pro"})
 
 PLAN_SPECS: dict[PlanTier, dict[str, Any]] = {
     "free": {
@@ -53,6 +64,18 @@ class QuotaExceededError(RuntimeError):
         super().__init__(message)
         self.metric = metric
         self.plan = plan
+
+
+class BillingConfigError(RuntimeError):
+    pass
+
+
+class BillingRequestError(RuntimeError):
+    pass
+
+
+class WebhookSignatureError(PermissionError):
+    pass
 
 
 def _is_usable_env(value: str | None) -> bool:
@@ -160,8 +183,54 @@ def _connect_usage_db() -> sqlite3.Connection:
         """
         CREATE TABLE IF NOT EXISTS user_plans (
             uid TEXT PRIMARY KEY,
-            plan TEXT NOT NULL DEFAULT 'free',
+            plan_tier TEXT NOT NULL DEFAULT 'free',
+            status TEXT NOT NULL DEFAULT 'active',
+            provider_ref TEXT,
+            expires_at TEXT,
             updated_at TEXT NOT NULL
+        )
+        """
+    )
+
+    existing_cols = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(user_plans)").fetchall()
+    }
+    if "plan_tier" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE user_plans ADD COLUMN plan_tier TEXT NOT NULL DEFAULT 'free'"
+        )
+        if "plan" in existing_cols:
+            conn.execute(
+                """
+                UPDATE user_plans
+                SET plan_tier = COALESCE(NULLIF(plan, ''), 'free')
+                WHERE plan IS NOT NULL AND TRIM(plan) != ''
+                """
+            )
+    if "status" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE user_plans ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
+        )
+    if "provider_ref" not in existing_cols:
+        conn.execute("ALTER TABLE user_plans ADD COLUMN provider_ref TEXT")
+    if "expires_at" not in existing_cols:
+        conn.execute("ALTER TABLE user_plans ADD COLUMN expires_at TEXT")
+    if "updated_at" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE user_plans ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"
+        )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS billing_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL UNIQUE,
+            uid TEXT,
+            event_type TEXT NOT NULL,
+            amount INTEGER,
+            currency TEXT,
+            processed_at TEXT NOT NULL
         )
         """
     )
@@ -181,12 +250,107 @@ def _connect_usage_db() -> sqlite3.Connection:
     return conn
 
 
+def init_usage_db() -> Path:
+    conn = _connect_usage_db()
+    conn.close()
+    return _USAGE_DB_PATH.resolve()
+
+
+@dataclass(frozen=True)
+class RazorpayConfig:
+    key_id: str | None
+    key_secret: str | None
+    webhook_secret: str | None
+    amount_paise: int = _DEFAULT_PRO_AMOUNT_PAISE
+    currency: str = "INR"
+    duration_days: int = _DEFAULT_PRO_DURATION_DAYS
+
+    @property
+    def checkout_configured(self) -> bool:
+        return bool(self.key_id and self.key_secret)
+
+    @property
+    def webhook_configured(self) -> bool:
+        return bool(self.webhook_secret)
+
+
+def _read_positive_int_env(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+        return parsed if parsed > 0 else default
+    except ValueError:
+        return default
+
+
+def get_razorpay_config() -> RazorpayConfig:
+    raw_key_id = os.getenv("RAZORPAY_KEY_ID")
+    raw_key_secret = os.getenv("RAZORPAY_KEY_SECRET")
+    raw_webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET")
+    return RazorpayConfig(
+        key_id=raw_key_id.strip() if _is_usable_env(raw_key_id) and raw_key_id else None,
+        key_secret=(
+            raw_key_secret.strip()
+            if _is_usable_env(raw_key_secret) and raw_key_secret
+            else None
+        ),
+        webhook_secret=(
+            raw_webhook_secret.strip()
+            if _is_usable_env(raw_webhook_secret) and raw_webhook_secret
+            else None
+        ),
+        amount_paise=_read_positive_int_env("RAZORPAY_PLAN_AMOUNT_PAISE", _DEFAULT_PRO_AMOUNT_PAISE),
+        currency="INR",
+        duration_days=_read_positive_int_env("RAZORPAY_PRO_DURATION_DAYS", _DEFAULT_PRO_DURATION_DAYS),
+    )
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _is_plan_expired(expires_at: str | None) -> bool:
+    raw = (expires_at or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed <= _now_utc()
+
+
 def _parse_csv_env(name: str) -> set[str]:
     raw = os.getenv(name) or ""
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
 def resolve_user_plan(identity: VerifiedIdentity) -> PlanTier:
+    conn = _connect_usage_db()
+    try:
+        row = conn.execute(
+            "SELECT plan_tier, status, expires_at FROM user_plans WHERE uid = ?",
+            (identity.uid,),
+        ).fetchone()
+        if row:
+            plan_tier = str(row[0] or "free").strip().lower()
+            status = str(row[1] or "active").strip().lower()
+            expires_at = row[2]
+            if (
+                plan_tier in _PRO_PLAN_ALIASES
+                and status == "active"
+                and not _is_plan_expired(expires_at)
+            ):
+                return "pro"
+    finally:
+        conn.close()
+
     pro_uids = _parse_csv_env("PRO_USER_UIDS")
     if identity.auth_verified and identity.uid in pro_uids:
         return "pro"
@@ -196,18 +360,321 @@ def resolve_user_plan(identity: VerifiedIdentity) -> PlanTier:
         if identity.email.lower() in pro_emails:
             return "pro"
 
+    return "free"
+
+
+def create_razorpay_order(
+    uid: str,
+    *,
+    email: str | None = None,
+) -> dict[str, Any]:
+    safe_uid = validate_workspace_uid(uid)
+    cfg = get_razorpay_config()
+    if not cfg.checkout_configured or not cfg.key_id or not cfg.key_secret:
+        raise BillingConfigError("Razorpay checkout credentials are not configured on the server.")
+
+    receipt = f"qc_{safe_uid[:16]}_{int(time.time())}"[:40]
+    notes: dict[str, str] = {
+        "uid": safe_uid,
+        "plan_tier": "business_pro",
+    }
+    if email:
+        notes["email"] = email[:120]
+
+    body = json.dumps(
+        {
+            "amount": cfg.amount_paise,
+            "currency": cfg.currency,
+            "receipt": receipt,
+            "notes": notes,
+        }
+    ).encode("utf-8")
+
+    auth_raw = f"{cfg.key_id}:{cfg.key_secret}".encode("utf-8")
+    auth_header = "Basic " + base64.b64encode(auth_raw).decode("ascii")
+
+    req = urllib.request.Request(
+        "https://api.razorpay.com/v1/orders",
+        data=body,
+        headers={
+            "Authorization": auth_header,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_resp = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise BillingRequestError(f"Razorpay order creation failed (HTTP {exc.code}).") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise BillingRequestError("Could not reach Razorpay API to create checkout order.") from exc
+
+    try:
+        parsed = json.loads(raw_resp)
+    except ValueError as exc:
+        raise BillingRequestError("Invalid response payload received from Razorpay.") from exc
+
+    order_id = str(parsed.get("id") or "").strip()
+    if not order_id:
+        raise BillingRequestError("Razorpay order response did not include an order ID.")
+
+    amount = int(parsed.get("amount") or cfg.amount_paise)
+    currency = str(parsed.get("currency") or cfg.currency)
+    return {
+        "order_id": order_id,
+        "amount": amount,
+        "currency": currency,
+        "key_id": cfg.key_id,
+        "plan_tier": "business_pro",
+    }
+
+
+def verify_razorpay_webhook_signature(
+    raw_body: bytes,
+    signature_header: str | None,
+    webhook_secret: str | None = None,
+) -> bool:
+    secret = (
+        webhook_secret.strip()
+        if isinstance(webhook_secret, str) and webhook_secret.strip()
+        else get_razorpay_config().webhook_secret
+    )
+    if not secret:
+        raise BillingConfigError("RAZORPAY_WEBHOOK_SECRET is not configured on the server.")
+
+    received = (signature_header or "").strip().lower()
+    if not received or not raw_body:
+        return False
+
+    expected = hmac.new(
+        secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest().lower()
+    return hmac.compare_digest(expected, received)
+
+
+def _extract_webhook_entities(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    nested = payload.get("payload")
+    if not isinstance(nested, dict):
+        return {}, {}, {}
+    payment_wrap = nested.get("payment")
+    refund_wrap = nested.get("refund")
+    order_wrap = nested.get("order")
+    payment_entity = (
+        payment_wrap.get("entity")
+        if isinstance(payment_wrap, dict) and isinstance(payment_wrap.get("entity"), dict)
+        else {}
+    )
+    refund_entity = (
+        refund_wrap.get("entity")
+        if isinstance(refund_wrap, dict) and isinstance(refund_wrap.get("entity"), dict)
+        else {}
+    )
+    order_entity = (
+        order_wrap.get("entity")
+        if isinstance(order_wrap, dict) and isinstance(order_wrap.get("entity"), dict)
+        else {}
+    )
+    return payment_entity, refund_entity, order_entity
+
+
+def _extract_uid_from_notes(
+    payload: dict[str, Any],
+    payment_entity: dict[str, Any],
+    refund_entity: dict[str, Any],
+    order_entity: dict[str, Any],
+) -> str | None:
+    for container in (payment_entity, refund_entity, order_entity, payload):
+        notes = container.get("notes")
+        if isinstance(notes, dict):
+            raw_uid = notes.get("uid")
+            if isinstance(raw_uid, str) and raw_uid.strip():
+                try:
+                    return validate_workspace_uid(raw_uid.strip())
+                except ValueError:
+                    pass
+    raw_top_uid = payload.get("uid")
+    if isinstance(raw_top_uid, str) and raw_top_uid.strip():
+        try:
+            return validate_workspace_uid(raw_top_uid.strip())
+        except ValueError:
+            pass
+    return None
+
+
+def _upsert_user_plan_tx(
+    conn: sqlite3.Connection,
+    *,
+    uid: str,
+    plan_tier: str,
+    status: str,
+    provider_ref: str | None,
+    expires_at: str | None,
+    updated_at: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO user_plans (uid, plan_tier, status, provider_ref, expires_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (uid) DO UPDATE SET
+            plan_tier = excluded.plan_tier,
+            status = excluded.status,
+            provider_ref = COALESCE(excluded.provider_ref, user_plans.provider_ref),
+            expires_at = excluded.expires_at,
+            updated_at = excluded.updated_at
+        """,
+        (uid, plan_tier, status, provider_ref, expires_at, updated_at),
+    )
+
+
+def process_razorpay_webhook_event(
+    payload: dict[str, Any],
+    *,
+    header_event_id: str | None = None,
+) -> dict[str, Any]:
+    event_type = str(payload.get("event") or "").strip()
+    if not event_type:
+        raise ValueError("Webhook payload missing 'event' field.")
+
+    payment_entity, refund_entity, order_entity = _extract_webhook_entities(payload)
+    payment_id = str(payment_entity.get("id") or "").strip() or None
+    refund_id = str(refund_entity.get("id") or "").strip() or None
+    order_id = str(
+        payment_entity.get("order_id")
+        or order_entity.get("id")
+        or ""
+    ).strip() or None
+
+    primary_entity_id = refund_id or payment_id or order_id or ""
+    raw_event_id = (
+        (header_event_id or "").strip()
+        or str(payload.get("event_id") or "").strip()
+        or str(payload.get("id") or "").strip()
+    )
+    if raw_event_id:
+        event_id = raw_event_id
+    elif primary_entity_id:
+        event_id = f"{event_type}:{primary_entity_id}"
+    else:
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:24]
+        event_id = f"{event_type}:{digest}"
+
+    uid = _extract_uid_from_notes(payload, payment_entity, refund_entity, order_entity)
+    provider_ref = refund_id or payment_id or order_id
+    lookup_refs = [ref for ref in (payment_id, order_id, refund_id) if ref]
+
+    raw_amount = refund_entity.get("amount") or payment_entity.get("amount") or order_entity.get("amount")
+    amount: int | None
+    try:
+        amount = int(raw_amount) if raw_amount is not None else None
+    except (TypeError, ValueError):
+        amount = None
+
+    raw_currency = (
+        refund_entity.get("currency")
+        or payment_entity.get("currency")
+        or order_entity.get("currency")
+    )
+    currency = str(raw_currency).strip().upper() if isinstance(raw_currency, str) and raw_currency.strip() else None
+
+    now_utc = _now_utc()
+    now_iso = now_utc.isoformat()
+    cfg = get_razorpay_config()
+
     conn = _connect_usage_db()
     try:
-        row = conn.execute(
-            "SELECT plan FROM user_plans WHERE uid = ?",
-            (identity.uid,),
-        ).fetchone()
-        if row and row[0] == "pro":
-            return "pro"
+        conn.execute("BEGIN IMMEDIATE")
+
+        if uid is None and lookup_refs:
+            placeholders = ", ".join("?" for _ in lookup_refs)
+            row = conn.execute(
+                f"SELECT uid FROM user_plans WHERE provider_ref IN ({placeholders}) LIMIT 1",
+                tuple(lookup_refs),
+            ).fetchone()
+            if row and isinstance(row[0], str):
+                uid = row[0]
+
+        try:
+            conn.execute(
+                """
+                INSERT INTO billing_events (event_id, uid, event_type, amount, currency, processed_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (event_id, uid, event_type, amount, currency, now_iso),
+            )
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            return {
+                "ok": True,
+                "duplicate": True,
+                "event_id": event_id,
+                "event_type": event_type,
+                "uid": uid,
+            }
+
+        if uid:
+            if event_type == "payment.captured":
+                expires_at = (now_utc + timedelta(days=cfg.duration_days)).isoformat()
+                _upsert_user_plan_tx(
+                    conn,
+                    uid=uid,
+                    plan_tier="business_pro",
+                    status="active",
+                    provider_ref=payment_id or order_id,
+                    expires_at=expires_at,
+                    updated_at=now_iso,
+                )
+            elif event_type == "payment.failed":
+                existing = conn.execute(
+                    "SELECT plan_tier, status, expires_at FROM user_plans WHERE uid = ?",
+                    (uid,),
+                ).fetchone()
+                has_active_pro = bool(
+                    existing
+                    and str(existing[0] or "").strip().lower() in _PRO_PLAN_ALIASES
+                    and str(existing[1] or "").strip().lower() == "active"
+                    and not _is_plan_expired(existing[2])
+                )
+                if not has_active_pro:
+                    _upsert_user_plan_tx(
+                        conn,
+                        uid=uid,
+                        plan_tier="free",
+                        status="failed",
+                        provider_ref=payment_id or order_id,
+                        expires_at=None,
+                        updated_at=now_iso,
+                    )
+            elif event_type == "refund.processed":
+                _upsert_user_plan_tx(
+                    conn,
+                    uid=uid,
+                    plan_tier="free",
+                    status="refunded",
+                    provider_ref=provider_ref,
+                    expires_at=now_iso,
+                    updated_at=now_iso,
+                )
+
+        conn.commit()
+        return {
+            "ok": True,
+            "duplicate": False,
+            "event_id": event_id,
+            "event_type": event_type,
+            "uid": uid,
+        }
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
-
-    return "free"
 
 
 def _read_counter(
