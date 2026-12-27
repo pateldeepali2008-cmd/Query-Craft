@@ -1,5 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { AuthUser } from '@/lib/firebaseAuth'
+import {
+  loadRazorpayCheckoutScript,
+  openRazorpayCheckout,
+} from '@/lib/razorpayCheckout'
+import { createBillingCheckoutOrder } from '@/services/queryApi'
 import type { Language, UsageQuotaStatus } from '@/types/query'
 
 interface UpgradeModalProps {
@@ -8,6 +13,9 @@ interface UpgradeModalProps {
   usage: UsageQuotaStatus | null
   user: AuthUser | null
   onClose: () => void
+  onReopenAfterCheckout?: () => void
+  onPaymentSuccess?: () => void | Promise<void>
+  onRequireAuth?: () => void
 }
 
 const upgradeCopy = {
@@ -39,11 +47,13 @@ const upgradeCopy = {
       'मल्टी-फ़ाइल SQL एनालिटिक्स और क्लाउड चैट इतिहास',
       'प्राथमिकता QURA AI प्रोसेसिंग और एक्सपोर्ट',
     ],
-    upiLabel: 'UPI से भुगतान करें',
-    copyUpi: 'UPI कॉपी करें',
-    copied: 'कॉपी हो गया!',
-    payUpi: 'UPI ऐप में ₹1,999 खोलें',
-    whatsappPro: 'WhatsApp पर अपग्रेड कन्फर्म करें',
+    payRazorpay: 'Razorpay से अपग्रेड करें (₹1,999/माह)',
+    payRazorpayBusy: 'चेकआउट खुल रहा है...',
+    payRazorpayActive: 'Business Pro सक्रिय है',
+    signInFirst: 'Razorpay चेकआउट के लिए पहले Firebase से साइन इन करें।',
+    signInCta: 'साइन इन करें',
+    paymentSuccessMsg: 'भुगतान प्राप्त हुआ! आपकी Business Pro योजना सक्रिय की जा रही है...',
+    checkoutCancelled: 'Razorpay भुगतान रद्द किया गया। आप कभी भी पुनः प्रयास कर सकते हैं।',
     entName: 'Entrepreneur Pro',
     entPrice: '₹3,999',
     entCycle: '/ माह',
@@ -55,7 +65,7 @@ const upgradeCopy = {
       'टीम रोल्स और शेड्यूल्ड रिपोर्ट्स',
     ],
     whatsappEarly: 'WhatsApp पर अर्ली एक्सेस पूछें',
-    uidFooter: 'अपग्रेड सक्रिय करने के लिए WhatsApp संदेश में अपनी यूज़र ID भेजें:',
+    accountLabel: 'खाता:',
   },
   en: {
     title: 'QURA AI Plans & Upgrade',
@@ -85,11 +95,13 @@ const upgradeCopy = {
       'Multi-table workspace SQL & history sync',
       'Priority QURA AI execution & report exports',
     ],
-    upiLabel: 'Pay via UPI',
-    copyUpi: 'Copy UPI ID',
-    copied: 'Copied!',
-    payUpi: 'Pay ₹1,999 via UPI App',
-    whatsappPro: 'Confirm via WhatsApp',
+    payRazorpay: 'Upgrade with Razorpay (₹1,999/mo)',
+    payRazorpayBusy: 'Opening Razorpay Checkout...',
+    payRazorpayActive: 'Business Pro Active',
+    signInFirst: 'Sign in with Firebase first to link Business Pro to your account.',
+    signInCta: 'Sign in to upgrade',
+    paymentSuccessMsg: 'Payment received! Activating Business Pro on your account...',
+    checkoutCancelled: 'Checkout was cancelled. You can retry anytime.',
     entName: 'Entrepreneur Pro',
     entPrice: '₹3,999',
     entCycle: '/ mo',
@@ -101,7 +113,7 @@ const upgradeCopy = {
       'Scheduled executive KPI alerts',
     ],
     whatsappEarly: 'WhatsApp Inquiry (Early Access)',
-    uidFooter: 'Share your account reference on WhatsApp to activate Business Pro:',
+    accountLabel: 'Account:',
   },
 } as const
 
@@ -137,57 +149,113 @@ export default function UpgradeModal({
   usage,
   user,
   onClose,
+  onReopenAfterCheckout,
+  onPaymentSuccess,
+  onRequireAuth,
 }: UpgradeModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const closingForCheckoutRef = useRef(false)
   const titleId = useId()
-  const [upiCopied, setUpiCopied] = useState(false)
-  const timerRef = useRef<number | null>(null)
+  const [checkoutBusy, setCheckoutBusy] = useState(false)
+  const [billingError, setBillingError] = useState<string | null>(null)
+  const [billingNotice, setBillingNotice] = useState<string | null>(null)
 
   const t = upgradeCopy[language]
   const currentPlan = usage?.plan ?? 'free'
-  const upiId = (import.meta.env.VITE_SUPPORT_UPI_ID || 'quraai@upi').trim()
+  const isAuthenticatedUser = Boolean(user && user.provider !== 'demo' && user.uid)
   const rawWhatsapp = (import.meta.env.VITE_SUPPORT_WHATSAPP || '919999999999').replace(/\D/g, '')
   const whatsappNumber = rawWhatsapp || '919999999999'
 
   const accountRef = user?.email || user?.uid || usage?.uid || 'demo-analyst'
-  const proInquiryText = encodeURIComponent(
-    `Hi QURA AI team! I want to activate Business Pro (₹1,999/mo) for account: ${accountRef}.`,
-  )
   const entInquiryText = encodeURIComponent(
     `Hi QURA AI team! Please notify me when Entrepreneur Pro (₹3,999/mo — Live DB + 9 AM WhatsApp) launches. Account: ${accountRef}.`,
   )
-  const upiLink = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent('QURA AI')}&am=1999&cu=INR&tn=${encodeURIComponent('QURA Business Pro')}`
-  const whatsappProUrl = `https://wa.me/${whatsappNumber}?text=${proInquiryText}`
   const whatsappEntUrl = `https://wa.me/${whatsappNumber}?text=${entInquiryText}`
 
   useEffect(() => {
     const dialog = dialogRef.current
     if (!dialog) return
     if (open) {
+      closingForCheckoutRef.current = false
       if (!dialog.open) dialog.showModal()
-    } else if (dialog.open) {
-      dialog.close()
+    } else {
+      if (dialog.open) dialog.close()
+      if (!closingForCheckoutRef.current) {
+        setBillingError(null)
+        setBillingNotice(null)
+        setCheckoutBusy(false)
+      }
     }
   }, [open])
 
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current)
-      }
-    }
-  }, [])
+  async function handleRazorpayCheckout() {
+    setBillingError(null)
+    setBillingNotice(null)
 
-  async function handleCopyUpi() {
-    try {
-      await navigator.clipboard.writeText(upiId)
-      setUpiCopied(true)
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current)
+    if (!isAuthenticatedUser) {
+      if (onRequireAuth) {
+        onRequireAuth()
+      } else {
+        setBillingError(t.signInFirst)
       }
-      timerRef.current = window.setTimeout(() => setUpiCopied(false), 2000)
-    } catch {
-      setUpiCopied(false)
+      return
+    }
+
+    setCheckoutBusy(true)
+    try {
+      const [order] = await Promise.all([
+        createBillingCheckoutOrder(),
+        loadRazorpayCheckoutScript(),
+      ])
+
+      // Close top-layer <dialog> right before opening Razorpay so checkout never renders behind it
+      closingForCheckoutRef.current = true
+      if (dialogRef.current?.open) {
+        dialogRef.current.close()
+      }
+      onClose()
+
+      await openRazorpayCheckout({
+        key: order.key_id,
+        amount: order.amount,
+        currency: order.currency,
+        name: 'QURA AI',
+        description: 'Business Pro — Monthly (5,000 prompts/mo)',
+        order_id: order.order_id,
+        prefill: {
+          email: user?.email ?? undefined,
+          name: user?.displayName ?? undefined,
+        },
+        theme: { color: '#2864ce' },
+        handler: () => {
+          closingForCheckoutRef.current = false
+          setCheckoutBusy(false)
+          setBillingError(null)
+          setBillingNotice(t.paymentSuccessMsg)
+          onReopenAfterCheckout?.()
+          void onPaymentSuccess?.()
+        },
+        modal: {
+          ondismiss: () => {
+            closingForCheckoutRef.current = false
+            setCheckoutBusy(false)
+            setBillingError(t.checkoutCancelled)
+            onReopenAfterCheckout?.()
+          },
+        },
+      })
+    } catch (err) {
+      const wasHiddenForCheckout = closingForCheckoutRef.current
+      closingForCheckoutRef.current = false
+      setCheckoutBusy(false)
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Unable to start Razorpay checkout.'
+      setBillingError(message)
+      if (wasHiddenForCheckout) {
+        onReopenAfterCheckout?.()
+      }
     }
   }
 
@@ -292,38 +360,49 @@ export default function UpgradeModal({
               ))}
             </ul>
 
-            <div className="mt-4 rounded-xl border border-slate-200/80 bg-slate-50/85 p-3 dark:border-white/[0.08] dark:bg-[#0b111d]">
-              <p className="text-[11px] font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
-                {t.upiLabel}
-              </p>
-              <div className="mt-1.5 flex items-center justify-between gap-2">
-                <code className="truncate font-mono text-xs font-bold text-[#182236] dark:text-cyan-200">
-                  {upiId}
-                </code>
+            <div className="mt-auto grid gap-2 pt-5">
+              {currentPlan === 'pro' ? (
+                <div className="inline-flex min-h-10 items-center justify-center rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-3 text-xs font-bold text-emerald-700 dark:text-emerald-200">
+                  {t.payRazorpayActive}
+                </div>
+              ) : (
                 <button
                   type="button"
-                  onClick={() => void handleCopyUpi()}
-                  className="shrink-0 cursor-pointer rounded-lg border border-slate-200/90 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#245bb7] hover:bg-slate-50 dark:border-white/[0.09] dark:bg-[#131822] dark:text-cyan-200"
+                  disabled={checkoutBusy}
+                  onClick={() => void handleRazorpayCheckout()}
+                  className="razorpay-upgrade-btn inline-flex min-h-10 cursor-pointer items-center justify-center rounded-xl bg-gradient-to-r from-[#2864ce] to-cyan-500 px-3 text-xs font-bold text-white shadow-sm disabled:cursor-wait disabled:opacity-65"
                 >
-                  {upiCopied ? t.copied : t.copyUpi}
+                  {checkoutBusy
+                    ? t.payRazorpayBusy
+                    : isAuthenticatedUser
+                      ? t.payRazorpay
+                      : t.signInCta}
                 </button>
-              </div>
-              <div className="mt-2.5 grid gap-2">
-                <a
-                  href={upiLink}
-                  className="inline-flex min-h-9 items-center justify-center rounded-xl bg-gradient-to-r from-[#2864ce] to-cyan-500 px-3 text-xs font-bold text-white shadow-xs transition-opacity hover:opacity-95"
+              )}
+
+              {!isAuthenticatedUser && currentPlan !== 'pro' && (
+                <p className="text-[11px] leading-4 text-slate-500 dark:text-slate-400">
+                  {t.signInFirst}
+                </p>
+              )}
+
+              {billingError && (
+                <p
+                  role="alert"
+                  className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-[11px] leading-4 font-medium text-rose-700 dark:text-rose-200"
                 >
-                  {t.payUpi}
-                </a>
-                <a
-                  href={whatsappProUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex min-h-9 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/12 px-3 text-xs font-bold text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-200"
+                  {billingError}
+                </p>
+              )}
+
+              {billingNotice && (
+                <p
+                  role="status"
+                  className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-2 text-[11px] leading-4 font-medium text-emerald-700 dark:text-emerald-200"
                 >
-                  {t.whatsappPro}
-                </a>
-              </div>
+                  {billingNotice}
+                </p>
+              )}
             </div>
           </article>
 
@@ -369,7 +448,7 @@ export default function UpgradeModal({
         </div>
 
         <p className="mt-4 text-center text-[11px] text-slate-500 dark:text-slate-400">
-          {t.uidFooter}{' '}
+          {t.accountLabel}{' '}
           <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#182236] dark:bg-white/[0.07] dark:text-cyan-200">
             {accountRef}
           </code>

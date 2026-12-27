@@ -36,14 +36,22 @@ from db_connector import run_safe_query
 from sql_guardrail import SQLGuardrailError, check_sql
 from usage_quota import (
     AuthVerificationError,
+    BillingConfigError,
+    BillingRequestError,
     QuotaExceededError,
+    RazorpayConfig,
     VerifiedIdentity,
+    create_razorpay_order,
     ensure_file_quota,
     ensure_prompt_quota,
+    get_razorpay_config,
     get_usage_status,
+    init_usage_db,
+    process_razorpay_webhook_event,
     record_file_usage,
     record_prompt_usage,
     resolve_request_identity,
+    verify_razorpay_webhook_signature,
 )
 from workspace_db import (
     WorkspaceDBError,
@@ -554,7 +562,23 @@ class FeedbackResponse(BaseModel):
     ok: bool
 
 
+def _get_razorpay_settings() -> RazorpayConfig:
+    return get_razorpay_config()
+
+
 app = FastAPI(title="QURA AI Backend")
+
+
+@app.on_event("startup")
+def _initialize_usage_and_billing_db() -> None:
+    db_path = init_usage_db()
+    razorpay_cfg = _get_razorpay_settings()
+    logger.info(
+        "Billing/usage SQLite initialized at %s (razorpay_checkout=%s, razorpay_webhook=%s)",
+        db_path,
+        razorpay_cfg.checkout_configured,
+        razorpay_cfg.webhook_configured,
+    )
 
 app.add_middleware(
     CORSMiddleware,
@@ -586,6 +610,63 @@ async def usage_endpoint(
 ) -> dict[str, Any]:
     identity = _resolve_identity_or_401(authorization, x_demo_session)
     return await run_in_threadpool(get_usage_status, identity, include_tables=True)
+
+
+@app.post("/api/billing/checkout")
+async def billing_checkout_endpoint(
+    authorization: str | None = Header(default=None),
+    x_demo_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    identity = _resolve_identity_or_401(authorization, x_demo_session)
+    if not identity.auth_verified:
+        raise HTTPException(
+            status_code=401,
+            detail="Please sign in with Firebase before upgrading to Business Pro.",
+        )
+
+    try:
+        return await run_in_threadpool(
+            create_razorpay_order,
+            identity.uid,
+            email=identity.email,
+        )
+    except BillingConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BillingRequestError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/billing/webhook")
+async def billing_webhook_endpoint(
+    request: Request,
+    x_razorpay_signature: str | None = Header(default=None, alias="X-Razorpay-Signature"),
+    x_razorpay_event_id: str | None = Header(default=None, alias="X-Razorpay-Event-Id"),
+) -> dict[str, Any]:
+    raw_body = await request.body()
+    try:
+        is_valid_sig = verify_razorpay_webhook_signature(raw_body, x_razorpay_signature)
+    except BillingConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    if not is_valid_sig:
+        raise HTTPException(status_code=400, detail="Invalid Razorpay webhook signature.")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.") from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object.")
+
+    try:
+        return await run_in_threadpool(
+            process_razorpay_webhook_event,
+            payload,
+            header_event_id=x_razorpay_event_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/upload")

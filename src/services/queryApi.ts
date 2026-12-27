@@ -1,6 +1,7 @@
 import { getAuthIdToken } from '@/lib/firebaseAuth'
 import { buildChatReply, resolveReplyLanguage } from '@/lib/intentRouter'
 import type {
+  BillingCheckoutOrder,
   ChatExecutionOutcome,
   ChatMessageMode,
   DatasetTarget,
@@ -51,9 +52,10 @@ export function getApiBaseUrl(): string {
 
 async function buildAuthorizedHeaders(
   extra: Record<string, string> = {},
+  forceRefresh = false,
 ): Promise<Record<string, string>> {
   const headers: Record<string, string> = { ...extra }
-  const idToken = await getAuthIdToken()
+  const idToken = await getAuthIdToken(forceRefresh)
   if (idToken) {
     headers.Authorization = `Bearer ${idToken}`
   }
@@ -76,6 +78,11 @@ export function resolveUploadEndpoint(): string {
 export function resolveUsageEndpoint(): string {
   const baseUrl = getApiBaseUrl()
   return baseUrl ? `${baseUrl}/usage` : '/usage'
+}
+
+export function resolveBillingCheckoutEndpoint(): string {
+  const baseUrl = getApiBaseUrl()
+  return baseUrl ? `${baseUrl}/api/billing/checkout` : '/api/billing/checkout'
 }
 
 export function resolveDeleteTableEndpoint(tableName: string): string {
@@ -455,6 +462,72 @@ export async function deleteWorkspaceTable(
   }
 
   return (await res.json()) as DeleteWorkspaceTableResponse
+}
+
+export async function createBillingCheckoutOrder(): Promise<BillingCheckoutOrder> {
+  const endpoint = resolveBillingCheckoutEndpoint()
+  const requestCheckout = async (forceRefresh: boolean) => {
+    const headers = await buildAuthorizedHeaders(
+      { 'Content-Type': 'application/json' },
+      forceRefresh,
+    )
+    return fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    })
+  }
+
+  let res = await requestCheckout(false)
+  if (res.status === 401) {
+    const refreshedToken = await getAuthIdToken(true)
+    if (refreshedToken) {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${refreshedToken}`,
+        },
+        body: JSON.stringify({}),
+      })
+    }
+  }
+
+  const contentType = res.headers.get('content-type') ?? ''
+  if (!res.ok) {
+    let detail = `Checkout request failed (HTTP ${res.status}).`
+    if (contentType.includes('application/json')) {
+      const errPayload = (await res.json()) as Record<string, unknown>
+      const errText = errPayload.detail ?? errPayload.message ?? errPayload.error
+      if (typeof errText === 'string' && errText.trim()) {
+        detail = errText.trim()
+      }
+    }
+    throw new QueryApiError(detail, false, { statusCode: res.status })
+  }
+
+  if (!contentType.includes('application/json')) {
+    throw new QueryApiError('Backend returned a non-JSON response for billing checkout.')
+  }
+
+  const payload = (await res.json()) as Partial<BillingCheckoutOrder>
+  if (
+    !payload ||
+    typeof payload.order_id !== 'string' ||
+    !payload.order_id.trim() ||
+    typeof payload.key_id !== 'string' ||
+    !payload.key_id.trim()
+  ) {
+    throw new QueryApiError('Incomplete Razorpay checkout order payload received.')
+  }
+
+  return {
+    order_id: payload.order_id,
+    amount: Number(payload.amount) || 199900,
+    currency: typeof payload.currency === 'string' ? payload.currency : 'INR',
+    key_id: payload.key_id,
+    plan_tier: typeof payload.plan_tier === 'string' ? payload.plan_tier : 'business_pro',
+  }
 }
 
 export async function executeQuery(
