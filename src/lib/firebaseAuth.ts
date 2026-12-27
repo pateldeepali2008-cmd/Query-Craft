@@ -335,7 +335,7 @@ export async function signOutCurrentUser(): Promise<void> {
   notifyListeners(null)
 }
 
-export async function getAuthIdToken(): Promise<string | null> {
+export async function getAuthIdToken(forceRefresh = false): Promise<string | null> {
   if (!isFirebaseConfigured || isDemoFallbackEnabled()) {
     return null
   }
@@ -346,7 +346,7 @@ export async function getAuthIdToken(): Promise<string | null> {
     }
     const current = auth.currentUser
     if (!current) return null
-    return await current.getIdToken()
+    return await current.getIdToken(forceRefresh)
   } catch {
     return null
   }
